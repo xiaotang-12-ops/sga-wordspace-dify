@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useRef } from "react"
+import { useState, useEffect } from "react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -8,8 +8,6 @@ import { Label } from "@/components/ui/label"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Alert, AlertDescription } from "@/components/ui/alert"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import {
@@ -21,10 +19,8 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Textarea } from "@/components/ui/textarea"
 import {
   Plus,
-  UserPlus,
   Trash2,
   Search,
   MoreVertical,
@@ -32,12 +28,7 @@ import {
   Shield,
   User,
   Upload,
-  Download,
   RefreshCw,
-  Filter,
-  CheckCircle,
-  XCircle,
-  Clock,
   AlertCircle
 } from "lucide-react"
 import type { Profile } from "@/lib/types/database"
@@ -90,7 +81,6 @@ export default function UserManagement({ companyId }: UserManagementProps) {
   // 对话框状态
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false)
-  const [isImportDialogOpen, setIsImportDialogOpen] = useState(false)
   const [selectedUser, setSelectedUser] = useState<ExtendedUser | null>(null)
 
   // 表单数据
@@ -101,18 +91,6 @@ export default function UserManagement({ companyId }: UserManagementProps) {
     displayName: "",
     role: "user" as "user" | "admin",
   })
-
-  // 批量导入
-  const [importFile, setImportFile] = useState<File | null>(null)
-  const [importConfig, setImportConfig] = useState({
-    generatePassword: true,
-    passwordLength: 12,
-    sendWelcomeEmail: false,
-    defaultRole: "user" as "user" | "admin"
-  })
-  const [importResults, setImportResults] = useState<any>(null)
-
-  const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     loadUsers()
@@ -293,64 +271,6 @@ export default function UserManagement({ companyId }: UserManagementProps) {
     }
   }
 
-  const handleImportUsers = async () => {
-    if (!importFile) {
-      setError("请选择要导入的CSV文件")
-      return
-    }
-
-    try {
-      setIsLoading(true)
-      setError(null)
-
-      const formData = new FormData()
-      formData.append("file", importFile)
-      formData.append("config", JSON.stringify(importConfig))
-
-      const response = await fetch("/api/admin/users/import", {
-        method: "POST",
-        body: formData,
-      })
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}))
-        throw new Error(errorData.error?.message || "导入用户失败")
-      }
-
-      const results = await response.json()
-      setImportResults(results)
-      setImportFile(null)
-      if (fileInputRef.current) {
-        fileInputRef.current.value = ""
-      }
-
-      await loadUsers()
-      logger.info("用户导入完成", {
-        successCount: results.results?.length || 0,
-        errorCount: results.errors?.length || 0
-      })
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : "导入用户失败"
-      setError(errorMessage)
-      logger.error("导入用户失败", error as Error)
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  const downloadTemplate = () => {
-    const csvContent = "username,email,password,displayName,role\nuser1,user1@example.com,password123,用户一,user\nadmin1,admin1@example.com,admin123,管理员一,admin"
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" })
-    const link = document.createElement("a")
-    const url = URL.createObjectURL(blob)
-    link.setAttribute("href", url)
-    link.setAttribute("download", "用户导入模板.csv")
-    link.style.visibility = "hidden"
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-  }
-
   const exportUsers = async () => {
     try {
       // 获取所有用户数据
@@ -409,16 +329,6 @@ export default function UserManagement({ companyId }: UserManagementProps) {
           <div className="flex flex-wrap gap-2">
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" onClick={downloadTemplate}>
-                  <Download className="w-4 h-4 mr-2" />
-                  下载模板
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>下载用户导入CSV模板</TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger asChild>
                 <Button variant="outline" onClick={exportUsers}>
                   <Upload className="w-4 h-4 mr-2" />
                   导出用户
@@ -426,15 +336,6 @@ export default function UserManagement({ companyId }: UserManagementProps) {
               </TooltipTrigger>
               <TooltipContent>导出当前用户列表</TooltipContent>
             </Tooltip>
-
-            <Dialog open={isImportDialogOpen} onOpenChange={setIsImportDialogOpen}>
-              <DialogTrigger asChild>
-                <Button variant="outline">
-                  <UserPlus className="w-4 h-4 mr-2" />
-                  批量导入
-                </Button>
-              </DialogTrigger>
-            </Dialog>
 
             <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
               <DialogTrigger asChild>

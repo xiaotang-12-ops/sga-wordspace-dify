@@ -34,7 +34,7 @@ async function testDifyConnection(config: any): Promise<{ success: boolean, mess
       return { success: false, message: 'Base URL格式不正确' }
     }
 
-    // 测试连接
+    // 1) 先测试 /parameters（URL/Key 基础可用性）
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), timeout)
 
@@ -50,7 +50,87 @@ async function testDifyConnection(config: any): Promise<{ success: boolean, mess
     clearTimeout(timeoutId)
 
     if (response.ok) {
-      return { success: true, message: 'Dify连接测试成功' }
+      // 2) 再测试 /chat-messages（必须“可聊天/流式输出”才算成功，避免假阳性）
+      const chatController = new AbortController()
+      const chatTimeoutId = setTimeout(() => chatController.abort(), timeout)
+
+      const chatResp = await fetch(`${baseUrl.replace(/\/$/, '')}/chat-messages`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          inputs: {},
+          query: 'Hello, this is a connection test.',
+          response_mode: 'streaming',
+          user: 'test-user'
+        }),
+        signal: chatController.signal
+      })
+
+      clearTimeout(chatTimeoutId)
+
+      if (!chatResp.ok) {
+        const errorText = await chatResp.text().catch(() => '')
+        return { success: false, message: `聊天测试失败: ${chatResp.status} ${errorText || chatResp.statusText}` }
+      }
+
+      const reader = chatResp.body?.getReader()
+      if (!reader) {
+        return { success: false, message: '聊天测试失败: 无法读取响应流' }
+      }
+
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let gotMessage = false
+
+      try {
+        while (!gotMessage) {
+          const { done, value } = await reader.read()
+          if (done) break
+
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() || ''
+
+          for (const line of lines) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('data: ')) continue
+
+            const dataStr = trimmed.slice(6).trim()
+            if (!dataStr || dataStr === '[DONE]') continue
+
+            let data: any
+            try {
+              data = JSON.parse(dataStr)
+            } catch {
+              continue
+            }
+
+            if (data?.event === 'error') {
+              return { success: false, message: `聊天测试失败: ${data?.message || 'invalid_param'}` }
+            }
+
+            if (data?.event === 'message' || data?.event === 'agent_message' || data?.event === 'message_end' || data?.event === 'agent_message_end') {
+              gotMessage = true
+              break
+            }
+          }
+        }
+      } finally {
+        try {
+          await reader.cancel()
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!gotMessage) {
+        return { success: false, message: '聊天测试失败: 未收到有效的流式响应（请检查应用类型/输入参数）' }
+      }
+
+      return { success: true, message: 'Dify连接测试成功（参数+聊天均通过，支持流式输出）' }
     } else if (response.status === 401) {
       return { success: false, message: 'API Key无效，请检查权限' }
     } else if (response.status === 404) {

@@ -24,6 +24,8 @@ export interface DifyClientConfig {
   baseURL: string
   apiKey: string
   userId: string
+  enableThinking?: boolean
+  thinkTokensPerSecond?: number
   autoGenerateName?: boolean
 }
 
@@ -62,7 +64,7 @@ export class EnhancedDifyClient {
 
 
   /**
-   * 发送消息到 Dify (阻塞模式，简化处理逻辑)
+   * 发送消息到 Dify（默认流式）
    */
   async sendMessage(
     query: string,
@@ -99,7 +101,7 @@ export class EnhancedDifyClient {
         hasApiKey: !!this.config.apiKey
       })
 
-      // 构建阻塞模式的请求体，通过内部 API 路由
+      // 构建请求体，通过内部 API 路由（/api/dify-chat）
       const requestBody: any = {
         model: 'dify-agent',
         messages: [
@@ -108,13 +110,15 @@ export class EnhancedDifyClient {
             content: query
           }
         ],
-        stream: false, // 改为阻塞模式
+        stream: true, // Dify Agent Chat App 不支持 blocking，这里强制走 streaming
         user: this.config.userId,
         // 传递 agent 配置
         agentConfig: {
           difyUrl: this.config.baseURL,
           difyKey: this.config.apiKey,
-          userId: this.config.userId
+          userId: this.config.userId,
+          enableThinking: Boolean(this.config.enableThinking),
+          thinkTokensPerSecond: this.config.thinkTokensPerSecond
         }
       }
 
@@ -139,11 +143,19 @@ export class EnhancedDifyClient {
       })
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+        const errorText = await response.text().catch(() => '')
+        throw new Error(
+          `HTTP ${response.status}: ${response.statusText}${errorText ? ` - ${errorText}` : ''}`,
+        )
       }
 
-      // 阻塞模式：直接获取完整响应
-      await this.processBlockingResponse(response, onMessage, onError, onComplete)
+      // 流式模式：解析 SSE（/api/dify-chat 会把 Dify SSE 转成 OpenAI chunk 格式）
+      const isStreamMode = requestBody.stream !== false
+      if (isStreamMode) {
+        await this.processOpenAIStreamResponse(response, onMessage, onError, onComplete)
+      } else {
+        await this.processBlockingResponse(response, onMessage, onError, onComplete)
+      }
 
     } catch (error) {
       if (error instanceof Error && error.name !== 'AbortError') {
@@ -243,6 +255,21 @@ export class EnhancedDifyClient {
     let messageId: string | null = null
     let conversationIdFromResponse = this.conversationId
     let attachments: any[] = []
+    let shouldStop = false
+
+    const upsertAttachments = (next: any[]) => {
+      if (!Array.isArray(next)) return
+      for (const item of next) {
+        if (!item || typeof item !== 'object') continue
+        const exists = attachments.some((existing) => {
+          if (!existing || typeof existing !== 'object') return false
+          if (item.url && existing.url) return item.url === existing.url
+          if (item.id && existing.id) return item.id === existing.id
+          return false
+        })
+        if (!exists) attachments.push(item)
+      }
+    }
 
     try {
       while (true) {
@@ -266,6 +293,7 @@ export class EnhancedDifyClient {
           const dataStr = trimmedLine.slice(6) // 移除 'data: ' 前缀
           if (dataStr === '[DONE]') {
             console.log('[DifyClient] 流式响应完成')
+            shouldStop = true
             break
           }
 
@@ -289,6 +317,18 @@ export class EnhancedDifyClient {
                 console.log('[DifyClient] 更新会话ID:', data.conversation_id)
               }
 
+              // 处理思考增量
+              if (delta?.thinking) {
+                const thinkingStr = typeof delta.thinking === 'string' ? delta.thinking : String(delta.thinking)
+                onMessage({
+                  type: 'thinking',
+                  content: thinkingStr,
+                  messageId: messageId || undefined,
+                  conversationId: conversationIdFromResponse || undefined,
+                  isComplete: false
+                })
+              }
+
               // 处理内容增量
               if (delta?.content) {
                 // 确保内容是字符串
@@ -305,13 +345,22 @@ export class EnhancedDifyClient {
 
               // 处理附件信息
               if (delta?.attachments && Array.isArray(delta.attachments)) {
-                attachments = delta.attachments
-                console.log('[DifyClient] 检测到附件:', attachments)
+                upsertAttachments(delta.attachments)
+              }
+
+              // 兼容：/api/dify-chat 在 chunk 顶层返回 attachments
+              if (data.attachments && Array.isArray(data.attachments)) {
+                upsertAttachments(data.attachments)
+              }
+
+              if (attachments.length > 0) {
+                console.log('[DifyClient] 当前附件数量:', attachments.length)
               }
 
               // 处理完成状态
               if (choice.finish_reason === 'stop') {
                 console.log('[DifyClient] 消息完成')
+                shouldStop = true
                 break
               }
             }
@@ -320,6 +369,8 @@ export class EnhancedDifyClient {
             console.warn('[DifyClient] 解析JSON失败:', parseError, '原始数据:', dataStr)
           }
         }
+
+        if (shouldStop) break
       }
 
       // 发送完成消息，包含附件信息
@@ -340,7 +391,11 @@ export class EnhancedDifyClient {
         onError?.(error)
       }
     } finally {
-      await reader.cancel()
+      try {
+        await reader.cancel()
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -472,7 +527,7 @@ export class EnhancedDifyClient {
           const thoughtContent = ensureString(data.thought)
           onMessage({
             type: 'thinking',
-            content: `<think>${thoughtContent}</think>`,
+            content: thoughtContent,
             isComplete: false
           })
         }

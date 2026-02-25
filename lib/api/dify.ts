@@ -45,37 +45,57 @@ export async function sendToDifyStream(
     let fullAnswer = ""
     let conversationIdResult = conversationId
     let messageIdResult = ""
+    let shouldStop = false
+    let streamError: string | null = null
+    const decoder = new TextDecoder()
+    let buffer = ""
 
     try {
-      while (true) {
+      while (!shouldStop) {
         const { done, value } = await reader.read()
         if (done) break
 
-        const chunk = new TextDecoder().decode(value)
-        const lines = chunk.split("\n").filter((line) => line.trim())
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split("\n")
+        buffer = lines.pop() || ""
 
         for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.slice(6))
+          const trimmed = line.trim()
+          if (!trimmed.startsWith("data: ")) continue
 
-              if (data.event === "message") {
-                fullAnswer += data.answer || ""
-                if (onChunk) {
-                  onChunk(data.answer || "")
-                }
-              } else if (data.event === "message_end") {
-                conversationIdResult = data.conversation_id || conversationIdResult
-                messageIdResult = data.id || messageIdResult
-              }
-            } catch (parseError) {
-              console.warn("解析流数据失败:", parseError)
-            }
+          const dataStr = trimmed.slice(6).trim()
+          if (!dataStr || dataStr === "[DONE]") continue
+
+          let data: any
+          try {
+            data = JSON.parse(dataStr)
+          } catch (parseError) {
+            console.warn("解析流数据失败:", parseError)
+            continue
+          }
+
+          if (data.event === "error") {
+            streamError = data.message || "Dify返回错误事件"
+            shouldStop = true
+            break
+          } else if (data.event === "message" || data.event === "agent_message") {
+            const chunkText = data.answer || ""
+            fullAnswer += chunkText
+            if (onChunk) onChunk(chunkText)
+          } else if (data.event === "message_end" || data.event === "agent_message_end") {
+            conversationIdResult = data.conversation_id || conversationIdResult
+            messageIdResult = data.message_id || data.id || messageIdResult
+            shouldStop = true
+            break
           }
         }
       }
     } finally {
       reader.releaseLock()
+    }
+
+    if (streamError) {
+      throw new Error(streamError)
     }
 
     return {
@@ -104,38 +124,15 @@ export async function sendToDify(
       throw new Error("缺少必要的参数")
     }
 
-    const response = await fetch(`${apiUrl}/chat-messages`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        inputs: {},
-        query: message.trim(),
-        response_mode: "blocking",
-        conversation_id: conversationId,
-        user: userId || "anonymous",
-      }),
-    })
-
-    if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`Dify API error: ${response.status} ${response.statusText} - ${errorText}`)
-    }
-
-    const data = await response.json()
-
-    // 验证响应数据
-    if (!data || typeof data !== "object") {
-      throw new Error("无效的API响应格式")
-    }
-
-    return {
-      answer: data.answer || "抱歉，我无法理解您的问题。",
-      conversation_id: data.conversation_id,
-      message_id: data.message_id,
-    }
+    // Dify Agent Chat App 可能不支持 blocking，这里统一走 streaming 再聚合成完整结果返回
+    return await sendToDifyStream(
+      apiUrl,
+      apiKey,
+      message.trim(),
+      conversationId,
+      undefined,
+      userId
+    )
   } catch (error) {
     console.error("Dify API调用失败:", error)
     return {

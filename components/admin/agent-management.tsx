@@ -146,7 +146,32 @@ export default function AgentManagement({ className }: AgentManagementProps) {
   const handleCreateAgent = async () => {
     try {
       setIsLoading(true)
-      
+
+      // 先测试连接
+      const testResponse = await fetch("/api/admin/agents/test-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: formData.platform.toUpperCase(),
+          config: {
+            baseUrl: formData.api_url,
+            apiKey: formData.api_key
+          }
+        })
+      })
+
+      if (testResponse.ok) {
+        const testData = await testResponse.json()
+        if (!testData.success) {
+          setError(`连接测试失败: ${testData.message || '请检查API配置'}`)
+          return
+        }
+      } else {
+        setError('连接测试失败，请检查API地址和密钥是否正确')
+        return
+      }
+
+      // 连接测试通过，创建智能体
       const response = await fetch("/api/admin/agents", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -169,9 +194,9 @@ export default function AgentManagement({ className }: AgentManagementProps) {
         is_active: true,
         model_config: {}
       })
-      
+
       await fetchAgents()
-      
+
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : "创建智能体失败"
       setError(errorMessage)
@@ -187,7 +212,39 @@ export default function AgentManagement({ className }: AgentManagementProps) {
 
     try {
       setIsLoading(true)
-      
+
+      // 先测试连接（如果API配置有变化）
+      const configChanged =
+        formData.api_url !== selectedAgent.api_url ||
+        formData.api_key !== selectedAgent.api_key ||
+        formData.platform !== selectedAgent.platform
+
+      if (configChanged) {
+        const testResponse = await fetch("/api/admin/agents/test-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            platform: formData.platform.toUpperCase(),
+            config: {
+              baseUrl: formData.api_url,
+              apiKey: formData.api_key
+            }
+          })
+        })
+
+        if (testResponse.ok) {
+          const testData = await testResponse.json()
+          if (!testData.success) {
+            setError(`连接测试失败: ${testData.message || '请检查API配置'}`)
+            return
+          }
+        } else {
+          setError('连接测试失败，请检查API地址和密钥是否正确')
+          return
+        }
+      }
+
+      // 连接测试通过（或配置未变化），更新智能体
       const response = await fetch(`/api/admin/agents/${selectedAgent.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -202,7 +259,7 @@ export default function AgentManagement({ className }: AgentManagementProps) {
       setIsEditDialogOpen(false)
       setSelectedAgent(null)
       await fetchAgents()
-      
+
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : "更新智能体失败"
       setError(errorMessage)
@@ -664,6 +721,112 @@ export default function AgentManagement({ className }: AgentManagementProps) {
                 </Button>
                 <Button onClick={handleCreateAgent} disabled={isLoading}>
                   {isLoading ? "创建中..." : "创建智能体"}
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* 编辑智能体对话框 */}
+        <Dialog open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen}>
+          <DialogContent className="max-w-2xl">
+            <DialogHeader>
+              <DialogTitle>编辑智能体</DialogTitle>
+              <DialogDescription>修改智能体配置信息</DialogDescription>
+            </DialogHeader>
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="edit-name">智能体名称 *</Label>
+                  <Input
+                    id="edit-name"
+                    value={formData.name}
+                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                    placeholder="请输入智能体名称"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-platform">平台类型 *</Label>
+                  <Select
+                    value={formData.platform}
+                    onValueChange={(value: "dify" | "openai" | "custom") =>
+                      setFormData({ ...formData, platform: value })
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="dify">Dify</SelectItem>
+                      <SelectItem value="openai">OpenAI</SelectItem>
+                      <SelectItem value="custom">自定义</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-description">描述</Label>
+                <Textarea
+                  id="edit-description"
+                  value={formData.description}
+                  onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                  placeholder="请输入智能体描述"
+                  rows={3}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-api_url">API地址 *</Label>
+                <Input
+                  id="edit-api_url"
+                  value={formData.api_url}
+                  onChange={(e) => setFormData({ ...formData, api_url: e.target.value })}
+                  placeholder="https://api.example.com"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-api_key">API密钥 *</Label>
+                <div className="relative">
+                  <Input
+                    id="edit-api_key"
+                    type={showApiKey ? "text" : "password"}
+                    value={formData.api_key}
+                    onChange={(e) => setFormData({ ...formData, api_key: e.target.value })}
+                    placeholder="请输入API密钥"
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="absolute right-0 top-0 h-full px-3"
+                    onClick={() => setShowApiKey(!showApiKey)}
+                  >
+                    {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </Button>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-avatar_url">头像地址</Label>
+                <Input
+                  id="edit-avatar_url"
+                  value={formData.avatar_url}
+                  onChange={(e) => setFormData({ ...formData, avatar_url: e.target.value })}
+                  placeholder="https://example.com/avatar.png"
+                />
+              </div>
+              <div className="flex items-center space-x-2">
+                <Switch
+                  id="edit-is_active"
+                  checked={formData.is_active}
+                  onCheckedChange={(checked) => setFormData({ ...formData, is_active: checked })}
+                />
+                <Label htmlFor="edit-is_active">启用智能体</Label>
+              </div>
+              <div className="flex justify-end space-x-2">
+                <Button variant="outline" onClick={() => setIsEditDialogOpen(false)}>
+                  取消
+                </Button>
+                <Button onClick={handleUpdateAgent} disabled={isLoading}>
+                  {isLoading ? "保存中..." : "保存修改"}
                 </Button>
               </div>
             </div>

@@ -10,6 +10,27 @@ interface SuperSimpleUploadProps {
   avatarUrl?: string
 }
 
+async function readUploadErrorMessage(response: Response): Promise<string> {
+  const contentType = response.headers.get("content-type") ?? ""
+
+  if (contentType.includes("application/json")) {
+    const data = await response.json().catch(() => null)
+    const message = data?.error?.message || data?.message
+    return message || `上传失败（HTTP ${response.status}）`
+  }
+
+  const text = await response.text().catch(() => "")
+  const trimmed = text.trim()
+
+  if (trimmed.startsWith("<")) {
+    return `上传失败（HTTP ${response.status}），服务端返回了非 JSON 内容（可能是 Next 错误页），请查看容器日志定位原因。`
+  }
+
+  return trimmed
+    ? `上传失败（HTTP ${response.status}）：${trimmed.slice(0, 200)}`
+    : `上传失败（HTTP ${response.status}）`
+}
+
 export function SuperSimpleUpload({ onUpload, photoUrl, avatarUrl }: SuperSimpleUploadProps) {
   const [isUploading, setIsUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
@@ -58,11 +79,18 @@ export function SuperSimpleUpload({ onUpload, photoUrl, avatarUrl }: SuperSimple
       setUploadProgress(100)
 
       if (!response.ok) {
-        const errorData = await response.json()
-        throw new Error(errorData.error?.message || `HTTP error! status: ${response.status}`)
+        throw new Error(await readUploadErrorMessage(response))
       }
 
-      const data = await response.json()
+      const contentType = response.headers.get("content-type") ?? ""
+      if (!contentType.includes("application/json")) {
+        throw new Error("上传失败：服务端返回数据格式异常（非 JSON）")
+      }
+
+      const data = await response.json().catch(() => null)
+      if (!data?.photoUrl || !data?.avatarUrl) {
+        throw new Error("上传失败：服务端返回缺少 photoUrl/avatarUrl")
+      }
       onUpload(data.photoUrl, data.avatarUrl)
 
       // 显示成功状态

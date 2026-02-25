@@ -14,6 +14,62 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 }
 
+const normalizeLoadingMessages = (rawValue: unknown): string[] => {
+  if (!rawValue) return []
+
+  if (Array.isArray(rawValue)) {
+    return Array.from(new Set(
+      rawValue
+        .map(item => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean)
+    ))
+  }
+
+  if (typeof rawValue === 'string') {
+    const rawText = rawValue.trim()
+    if (!rawText) return []
+
+    try {
+      const parsed = JSON.parse(rawText)
+      if (Array.isArray(parsed)) {
+        return Array.from(new Set(
+          parsed
+            .map(item => (typeof item === 'string' ? item.trim() : ''))
+            .filter(Boolean)
+        ))
+      }
+    } catch {
+      // 非 JSON 字符串，按多行文本处理
+    }
+
+    return Array.from(new Set(
+      rawText
+        .split(/\r?\n/)
+        .map(item => item.trim())
+        .filter(Boolean)
+    ))
+  }
+
+  return []
+}
+
+const THINK_SPEED_MIN = 1
+const THINK_SPEED_MAX = 100
+const DEFAULT_THINK_SPEED = 10
+
+const normalizeThinkSpeed = (rawValue: unknown): number => {
+  const parsed = Number(rawValue)
+  if (!Number.isFinite(parsed)) return DEFAULT_THINK_SPEED
+  const rounded = Math.round(parsed)
+  return Math.min(THINK_SPEED_MAX, Math.max(THINK_SPEED_MIN, rounded))
+}
+
+const normalizeEnableThinking = (rawValue: unknown): boolean => {
+  if (typeof rawValue === 'boolean') return rawValue
+  if (typeof rawValue === 'string') return rawValue.toLowerCase() === 'true'
+  return false
+}
+
 // Handle preflight requests
 export async function OPTIONS() {
   return new NextResponse(null, { status: 200, headers: corsHeaders })
@@ -69,6 +125,9 @@ export const GET = withAuth(async (request) => {
         processed.chineseName = ensureString(processed.chineseName, 'chineseName')
         processed.englishName = ensureString(processed.englishName, 'englishName')
         processed.position = ensureString(processed.position, 'position')
+        processed.loadingMessages = normalizeLoadingMessages((processed as any).loadingMessages)
+        ;(processed as any).enableThinking = normalizeEnableThinking((processed as any).enableThinking)
+        ;(processed as any).thinkTokensPerSecond = normalizeThinkSpeed((processed as any).thinkTokensPerSecond)
 
         console.log(`[API] 处理Agent ${agent.chineseName}:`, {
           id: agent.id,
@@ -178,6 +237,9 @@ export const GET = withAuth(async (request) => {
       processed.chineseName = ensureString(processed.chineseName, 'chineseName')
       processed.englishName = ensureString(processed.englishName, 'englishName')
       processed.position = ensureString(processed.position, 'position')
+      processed.loadingMessages = normalizeLoadingMessages((processed as any).loadingMessages)
+      ;(processed as any).enableThinking = normalizeEnableThinking((processed as any).enableThinking)
+      ;(processed as any).thinkTokensPerSecond = normalizeThinkSpeed((processed as any).thinkTokensPerSecond)
 
       console.log(`[API] 处理用户Agent ${agent.chineseName}:`, {
         id: agent.id,

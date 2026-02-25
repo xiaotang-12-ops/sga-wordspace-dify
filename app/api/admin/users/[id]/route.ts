@@ -29,13 +29,13 @@ const updateUserSchema = z.object({
   userId: z.string().min(1, "用户ID不能为空").max(50, "用户ID过长").optional(),
   phone: z.string().min(1, "电话号码不能为空").optional(),
   chineseName: z.string().min(1, "中文姓名不能为空").max(50, "中文姓名过长").optional(),
-  englishName: z.string().max(50, "英文姓名过长").optional(),
-  email: z.string().email("邮箱格式不正确").optional(),
-  departmentId: z.string().optional(),
-  position: z.string().max(100, "职位过长").optional(),
+  englishName: z.string().max(50, "英文姓名过长").nullable().optional(),
+  email: z.string().email("邮箱格式不正确").nullable().optional(),
+  departmentId: z.string().nullable().optional(),
+  position: z.string().max(100, "职位过长").nullable().optional(),
   role: z.nativeEnum(UserRole).optional(),
   password: z.string().min(6, "密码至少6位").optional(),
-  avatarUrl: z.string().optional(),
+  avatarUrl: z.string().nullable().optional(),
 })
 
 // PUT /api/admin/users/[id] - 更新用户

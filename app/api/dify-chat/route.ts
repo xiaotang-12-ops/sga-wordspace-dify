@@ -48,13 +48,197 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+type ThinkExtractResult = {
+  thinking: string;
+  answer: string;
+  hasThinkMarker: boolean;
+};
+
+const THINK_OPEN_REGEX = /[\[【]\s*(?:THINK|思考|开始思考)\s*[\]】]/i;
+const THINK_CLOSE_REGEX = /[\[【]\s*\/\s*(?:THINK|思考)\s*[\]】]|[\[【]\s*(?:结束思考)\s*[\]】]/i;
+const THINK_OPEN_REGEX_GLOBAL = /[\[【]\s*(?:THINK|思考|开始思考)\s*[\]】]/gi;
+
+function toSafeText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+function sanitizeThinkText(raw: string): string {
+  return toSafeText(raw)
+    .replace(/<\s*\/?\s*think\s*>/gi, "")
+    .replace(/[\[【]\s*(?:THINK|思考|开始思考)\s*[\]】]/gi, "")
+    .replace(/[\[【]\s*\/\s*(?:THINK|思考)\s*[\]】]/gi, "")
+    .replace(/[\[【]\s*(?:结束思考)\s*[\]】]/gi, "")
+    .trim();
+}
+
+function extractThinkPayloadFromText(raw: unknown): ThinkExtractResult {
+  const safeRaw = toSafeText(raw).trim();
+  if (!safeRaw) return { thinking: "", answer: "", hasThinkMarker: false };
+
+  const openMatch = THINK_OPEN_REGEX.exec(safeRaw);
+  if (!openMatch || openMatch.index === undefined) {
+    return { thinking: "", answer: safeRaw, hasThinkMarker: false };
+  }
+
+  const openStart = openMatch.index;
+  const openEnd = openStart + openMatch[0].length;
+  const restAfterOpen = safeRaw.slice(openEnd);
+  const closeMatch = THINK_CLOSE_REGEX.exec(restAfterOpen);
+
+  if (closeMatch && closeMatch.index !== undefined && closeMatch.index >= 0) {
+    const closeStart = openEnd + closeMatch.index;
+    const closeEnd = closeStart + closeMatch[0].length;
+    const thinking = sanitizeThinkText(safeRaw.slice(openEnd, closeStart));
+    const answer = `${safeRaw.slice(0, openStart)} ${safeRaw.slice(closeEnd)}`.trim();
+
+    return {
+      thinking,
+      answer,
+      hasThinkMarker: true,
+    };
+  }
+
+  // 双开标记：[THINK]... [THINK] ...（兼容大小写、空格、全角）
+  THINK_OPEN_REGEX_GLOBAL.lastIndex = 0;
+  const repeatedMatches = [...safeRaw.matchAll(THINK_OPEN_REGEX_GLOBAL)];
+  if (repeatedMatches.length >= 2) {
+    const first = repeatedMatches[0];
+    const second = repeatedMatches[1];
+    const firstEnd = (first.index || 0) + first[0].length;
+    const secondStart = second.index || 0;
+    const secondEnd = secondStart + second[0].length;
+
+    return {
+      thinking: sanitizeThinkText(safeRaw.slice(firstEnd, secondStart)),
+      answer: safeRaw.slice(secondEnd).trim(),
+      hasThinkMarker: true,
+    };
+  }
+
+  // 只有一个 THINK 标记时，视为纯思考内容（后续分片可能补齐第二个 THINK）
+  return {
+    thinking: sanitizeThinkText(restAfterOpen),
+    answer: "",
+    hasThinkMarker: true,
+  };
+}
+
+function hasCompleteThinkSegment(raw: unknown): boolean {
+  const safeRaw = toSafeText(raw);
+  if (!safeRaw) return false;
+  if (THINK_CLOSE_REGEX.test(safeRaw)) return true;
+  THINK_OPEN_REGEX_GLOBAL.lastIndex = 0;
+  const openMatches = [...safeRaw.matchAll(THINK_OPEN_REGEX_GLOBAL)];
+  return openMatches.length >= 2;
+}
+
+function resolveWorkflowOutputs(data: any): any {
+  if (!data || typeof data !== "object") return null;
+
+  if (data.outputs) return data.outputs;
+  if (data.data?.outputs) return data.data.outputs;
+  return null;
+}
+
+function resolveWorkflowAnswer(data: any): string {
+  const outputs = resolveWorkflowOutputs(data);
+  if (!outputs) return "";
+
+  if (typeof outputs === "string") return outputs;
+  if (typeof outputs !== "object") return toSafeText(outputs);
+
+  const candidate =
+    outputs.answer ??
+    outputs.result ??
+    outputs.output ??
+    outputs.content ??
+    outputs.text;
+
+  if (candidate !== undefined && candidate !== null) {
+    return toSafeText(candidate);
+  }
+
+  return JSON.stringify(outputs);
+}
+
+function normalizeBoolean(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return value.toLowerCase() === "true";
+  if (typeof value === "number") return value === 1;
+  return false;
+}
+
+function normalizeThinkSpeed(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return 10;
+  const rounded = Math.round(parsed);
+  return Math.min(100, Math.max(1, rounded));
+}
+
+function appendStreamDelta(current: string, incoming: string): { next: string; delta: string } {
+  const safeCurrent = toSafeText(current);
+  const safeIncoming = toSafeText(incoming);
+
+  if (!safeIncoming) return { next: safeCurrent, delta: "" };
+  if (!safeCurrent) return { next: safeIncoming, delta: safeIncoming };
+  if (safeIncoming === safeCurrent) return { next: safeCurrent, delta: "" };
+
+  // 兼容“累计全量”模式：incoming = current + 增量
+  if (safeIncoming.startsWith(safeCurrent)) {
+    return {
+      next: safeIncoming,
+      delta: safeIncoming.slice(safeCurrent.length),
+    };
+  }
+
+  // 兼容“重复片段重发”模式：incoming 等于 current 末尾内容
+  if (safeCurrent.endsWith(safeIncoming)) {
+    return { next: safeCurrent, delta: "" };
+  }
+
+  const maxOverlap = Math.min(safeCurrent.length, safeIncoming.length);
+  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+    if (safeCurrent.slice(-overlap) === safeIncoming.slice(0, overlap)) {
+      const suffix = safeIncoming.slice(overlap);
+      return {
+        next: safeCurrent + suffix,
+        delta: suffix,
+      };
+    }
+  }
+
+  return {
+    next: safeCurrent + safeIncoming,
+    delta: safeIncoming,
+  };
+}
+
 export async function POST(req: NextRequest) {
   console.log("[Dify Chat] 收到请求:", req.method, req.url);
 
   try {
     // 获取请求体
     const body = await req.json();
-    console.log("[Dify Chat] 请求体:", JSON.stringify(body, null, 2));
+    // 避免在日志中泄露敏感信息（如 Dify API Key）
+    const safeBodyForLog = {
+      ...body,
+      agentConfig: body?.agentConfig
+        ? {
+            ...body.agentConfig,
+            difyKey: body.agentConfig.difyKey ? "***" : body.agentConfig.difyKey,
+          }
+        : body?.agentConfig,
+    };
+    console.log("[Dify Chat] 请求体:", JSON.stringify(safeBodyForLog, null, 2));
+
+    const enableThinking = normalizeBoolean(body?.agentConfig?.enableThinking);
+    const thinkTokensPerSecond = normalizeThinkSpeed(body?.agentConfig?.thinkTokensPerSecond);
+    console.log("[Dify Chat] 思考配置:", {
+      enableThinking,
+      thinkTokensPerSecond
+    });
 
     // 获取Agent配置（优先使用传入的配置）
     const difyBaseUrl = body.agentConfig?.difyUrl || DEFAULT_DIFY_BASE_URL;
@@ -176,10 +360,11 @@ export async function POST(req: NextRequest) {
     // 根据请求决定响应模式
     const isStreamMode = body.stream !== false; // 默认流式，除非明确指定为false
 
+    // Dify Agent Chat App 不支持 blocking；这里统一用 streaming（即使前端不需要流式，也可在本服务端聚合后返回）
     const difyRequestBody = {
       inputs: {},
       query: query,
-      response_mode: isStreamMode ? "streaming" : "blocking", // 支持阻塞模式
+      response_mode: "streaming",
       user: userId,
       ...(body.conversation_id && { conversation_id: body.conversation_id }), // 如果有conversation_id则传递
       ...(files.length > 0 && { files }) // 如果有文件则传递
@@ -248,186 +433,35 @@ export async function POST(req: NextRequest) {
     // 根据响应模式处理
     if (isStreamMode) {
       console.log("[Dify Chat] 处理流式响应");
+      let streamedAnswerBuffer = '';
+      let streamedThinkingBuffer = '';
+      let primaryAnswerEventType: 'message' | 'agent_message' | null = null;
+      const sseDecoder = new TextDecoder();
+      let pendingSSELine = '';
       
       // 创建转换流，将Dify格式转换为OpenAI格式
       const transformStream = new TransformStream({
         transform(chunk, controller) {
-          const text = new TextDecoder().decode(chunk);
-          const lines = text.split('\n');
+          pendingSSELine += sseDecoder.decode(chunk, { stream: true });
+          const lines = pendingSSELine.split('\n');
+          pendingSSELine = lines.pop() || '';
           
           for (const line of lines) {
             if (line.startsWith('data: ') && line.length > 6) {
               try {
-                const jsonStr = line.slice(6);
-                console.log('[Dify Chat] 原始JSON字符串:', jsonStr.substring(0, 200));
-
-                // 尝试清理JSON字符串，处理各种转义字符
-                let cleanJsonStr = jsonStr;
-
-                // 处理Unicode转义
-                cleanJsonStr = cleanJsonStr.replace(/\\u[\dA-F]{4}/gi, (match) => {
-                  try {
-                    return JSON.parse('"' + match + '"');
-                  } catch {
-                    return match;
-                  }
-                });
-
-                // 处理其他可能的转义问题
-                // 先处理双反斜杠
-                cleanJsonStr = cleanJsonStr.replace(/\\\\/g, '\\');
-
-                // 改进的Unicode转义序列处理
-                try {
-                  // 先修复不完整的Unicode转义序列
-                  cleanJsonStr = cleanJsonStr.replace(/\\u([0-9a-fA-F]{1,3})(?![0-9a-fA-F])/g, (match, hex) => {
-                    // 补齐不足4位的Unicode转义序列
-                    const paddedHex = hex.padEnd(4, '0');
-                    return String.fromCharCode(parseInt(paddedHex, 16));
-                  });
-
-                  // 处理完整的Unicode转义序列
-                  cleanJsonStr = cleanJsonStr.replace(/\\u([0-9a-fA-F]{4})/g, (match, hex) => {
-                    return String.fromCharCode(parseInt(hex, 16));
-                  });
-
-                  // 移除任何剩余的无效Unicode转义
-                  cleanJsonStr = cleanJsonStr.replace(/\\u(?![0-9a-fA-F]{4})/g, '');
-                } catch (e) {
-                  console.log('[Dify Chat] Unicode转义处理失败:', e);
-                  // 如果Unicode处理失败，移除所有Unicode转义序列
-                  cleanJsonStr = cleanJsonStr.replace(/\\u[0-9a-fA-F]{0,4}/g, '?');
+                const jsonStr = line.slice(6).trim();
+                if (!jsonStr || jsonStr === '[DONE]') {
+                  continue;
                 }
+                console.log('[Dify Chat] 原始JSON字符串:', jsonStr.substring(0, 200));
 
                 let data;
                 try {
-                  data = JSON.parse(cleanJsonStr);
+                  data = JSON.parse(jsonStr);
                 } catch (parseError) {
-                  console.log('[Dify Chat] JSON解析失败，尝试修复:', parseError);
-                  console.log('[Dify Chat] 原始数据:', cleanJsonStr);
-
-                  // 尝试修复常见的JSON问题
-                  let fixedJsonStr = cleanJsonStr;
-
-                  // 移除末尾的不完整内容（可能是截断导致的）
-                  if (fixedJsonStr.endsWith('\\u')) {
-                    fixedJsonStr = fixedJsonStr.slice(0, -2);
-                  } else if (fixedJsonStr.match(/\\u[0-9a-fA-F]{1,3}$/)) {
-                    fixedJsonStr = fixedJsonStr.replace(/\\u[0-9a-fA-F]{1,3}$/, '');
-                  }
-
-                  // 特殊处理：如果是错误事件，尝试提取关键信息
-                  if (fixedJsonStr.includes('"event": "error"')) {
-                    try {
-                      // 尝试提取基本的错误信息，忽略复杂的message字段
-                      const eventMatch = fixedJsonStr.match(/"event":\s*"error"/);
-                      const conversationMatch = fixedJsonStr.match(/"conversation_id":\s*"([^"]+)"/);
-                      const messageIdMatch = fixedJsonStr.match(/"message_id":\s*"([^"]+)"/);
-                      const codeMatch = fixedJsonStr.match(/"code":\s*"([^"]+)"/);
-                      const statusMatch = fixedJsonStr.match(/"status":\s*(\d+)/);
-
-                      if (eventMatch) {
-                        // 构建一个简化的错误对象
-                        const simpleError = {
-                          event: "error",
-                          conversation_id: conversationMatch ? conversationMatch[1] : "",
-                          message_id: messageIdMatch ? messageIdMatch[1] : "",
-                          code: codeMatch ? codeMatch[1] : "unknown",
-                          status: statusMatch ? parseInt(statusMatch[1]) : 500,
-                          message: "API令牌额度已用尽或服务不可用" // 从原始数据推断
-                        };
-
-                        fixedJsonStr = JSON.stringify(simpleError);
-                        console.log('[Dify Chat] 构建简化错误对象:', fixedJsonStr);
-                      }
-                    } catch (e) {
-                      console.log('[Dify Chat] 错误事件简化处理失败:', e);
-                    }
-                  }
-
-                  // 通用JSON修复：处理截断的字符串
-                  if (!fixedJsonStr.includes('"event": "error"')) {
-                    // 对于非错误事件，尝试修复截断的JSON
-
-                    // 1. 如果字符串在message字段中被截断，尝试安全截断
-                    if (fixedJsonStr.includes('"answer":') || fixedJsonStr.includes('"content":')) {
-                      const lastCompleteQuote = fixedJsonStr.lastIndexOf('",');
-                      const lastCompleteField = fixedJsonStr.lastIndexOf('":"');
-
-                      if (lastCompleteQuote > lastCompleteField) {
-                        // 截断到最后一个完整的字段
-                        fixedJsonStr = fixedJsonStr.substring(0, lastCompleteQuote + 1) + '}';
-                      } else {
-                        // 查找最后一个安全的截断点
-                        const safePoints = [
-                          fixedJsonStr.lastIndexOf('。"'),
-                          fixedJsonStr.lastIndexOf('."'),
-                          fixedJsonStr.lastIndexOf('!"'),
-                          fixedJsonStr.lastIndexOf('?"'),
-                          fixedJsonStr.lastIndexOf(' "')
-                        ].filter(pos => pos > 0);
-
-                        if (safePoints.length > 0) {
-                          const safePoint = Math.max(...safePoints);
-                          fixedJsonStr = fixedJsonStr.substring(0, safePoint + 2) + '}';
-                        }
-                      }
-                    }
-                  }
-
-                  // 修复未闭合的字符串
-                  const openQuotes = (fixedJsonStr.match(/"/g) || []).length;
-                  if (openQuotes % 2 !== 0) {
-                    fixedJsonStr += '"';
-                  }
-
-                  // 修复未闭合的对象和数组
-                  const openBraces = (fixedJsonStr.match(/{/g) || []).length;
-                  const closeBraces = (fixedJsonStr.match(/}/g) || []).length;
-                  const openBrackets = (fixedJsonStr.match(/\[/g) || []).length;
-                  const closeBrackets = (fixedJsonStr.match(/\]/g) || []).length;
-
-                  for (let i = 0; i < openBrackets - closeBrackets; i++) {
-                    fixedJsonStr += ']';
-                  }
-                  for (let i = 0; i < openBraces - closeBraces; i++) {
-                    fixedJsonStr += '}';
-                  }
-
-                  try {
-                    data = JSON.parse(fixedJsonStr);
-                    console.log('[Dify Chat] JSON修复成功');
-                  } catch (fixError) {
-                    console.log('[Dify Chat] JSON修复失败，检查是否为错误事件:', fixError, '\n原始数据:', cleanJsonStr);
-
-                    // 如果包含错误关键词，发送一个通用错误消息，但不结束流
-                    if (cleanJsonStr.includes('"event": "error"') || cleanJsonStr.includes('该令牌额度已用尽') || cleanJsonStr.includes('API request failed')) {
-                      console.log('[Dify Chat] 检测到错误事件，发送通用错误消息');
-
-                      // 发送通用错误消息，但不结束流（让其他机制处理结束）
-                      const genericError = {
-                        id: 'dify-error-' + Date.now(),
-                        object: 'chat.completion.chunk',
-                        created: Math.floor(Date.now() / 1000),
-                        model: 'dify-agent',
-                        choices: [{
-                          index: 0,
-                          delta: {
-                            content: `❌ **API服务错误**\n\n服务暂时不可用，可能的原因：\n- API令牌额度已用尽\n- 服务配置错误\n- 网络连接问题\n\n请检查API配置或联系管理员。\n\n---\n*错误时间: ${new Date().toLocaleString()}*`
-                          },
-                          finish_reason: null
-                        }]
-                      };
-
-                      controller.enqueue(
-                        new TextEncoder().encode(`data: ${JSON.stringify(genericError)}\n\n`)
-                      );
-
-                      // 不发送结束标记，让流继续或由其他机制结束
-                    }
-
-                    continue;
-                  }
+                  console.warn('[Dify Chat] JSON解析失败，跳过该SSE行:', parseError);
+                  console.warn('[Dify Chat] 失败数据片段:', jsonStr.substring(0, 200));
+                  continue;
                 }
                 console.log('[Dify Chat] 解析的数据:', data);
                 console.log('[Dify Chat] 事件类型:', data.event);
@@ -442,6 +476,15 @@ export async function POST(req: NextRequest) {
 
                 // 转换Dify格式到OpenAI格式
                 if ((data.event === 'message' || data.event === 'agent_message') && data.answer !== undefined) {
+                  const answerEventType = data.event as 'message' | 'agent_message';
+                  if (!primaryAnswerEventType) {
+                    primaryAnswerEventType = answerEventType;
+                    console.log(`[Dify Chat] 选择回答主事件通道: ${primaryAnswerEventType}`);
+                  } else if (primaryAnswerEventType !== answerEventType) {
+                    console.log(`[Dify Chat] 跳过重复回答事件通道: ${answerEventType} (主通道: ${primaryAnswerEventType})`);
+                    continue;
+                  }
+
                   // 处理文件和图片链接
                   const attachments: any[] = [];
 
@@ -530,9 +573,42 @@ export async function POST(req: NextRequest) {
                     });
                   }
 
-                  // 确保content是字符串
-                  const contentString = typeof data.answer === 'string' ? data.answer :
-                                       data.answer ? JSON.stringify(data.answer) : '';
+                  // 确保内容是字符串；当开启 THINK 时先拆分思考/回答，再分别做增量去重
+                  const rawContentString = typeof data.answer === 'string'
+                    ? data.answer
+                    : data.answer ? JSON.stringify(data.answer) : '';
+                  const extractedChunk = enableThinking
+                    ? extractThinkPayloadFromText(rawContentString)
+                    : { thinking: '', answer: rawContentString, hasThinkMarker: false };
+                  const hasCompleteThinkInChunk = extractedChunk.hasThinkMarker && hasCompleteThinkSegment(rawContentString);
+
+                  let thinkingDelta = '';
+                  if (enableThinking && extractedChunk.thinking && hasCompleteThinkInChunk) {
+                    const thinkingAppend = appendStreamDelta(streamedThinkingBuffer, extractedChunk.thinking);
+                    streamedThinkingBuffer = thinkingAppend.next;
+                    thinkingDelta = thinkingAppend.delta;
+                  }
+
+                  const answerSource = extractedChunk.hasThinkMarker
+                    ? (hasCompleteThinkInChunk ? extractedChunk.answer : '')
+                    : rawContentString;
+                  const answerAppend = appendStreamDelta(streamedAnswerBuffer, answerSource);
+                  streamedAnswerBuffer = answerAppend.next;
+                  const contentString = answerAppend.delta;
+                  if (!contentString && !thinkingDelta && attachments.length === 0) {
+                    continue;
+                  }
+
+                  const deltaPayload: Record<string, any> = {};
+                  if (thinkingDelta) {
+                    deltaPayload.thinking = thinkingDelta;
+                  }
+                  if (contentString) {
+                    deltaPayload.content = contentString;
+                  }
+                  if (attachments.length > 0) {
+                    deltaPayload.attachments = attachments;
+                  }
 
                   const openaiFormat = {
                     id: data.message_id || 'dify-msg',
@@ -543,9 +619,7 @@ export async function POST(req: NextRequest) {
                     attachments: attachments.length > 0 ? attachments : undefined,
                     choices: [{
                       index: 0,
-                      delta: {
-                        content: contentString
-                      },
+                      delta: deltaPayload,
                       finish_reason: null
                     }]
                   };
@@ -555,17 +629,26 @@ export async function POST(req: NextRequest) {
                   );
                 }
 
-                // 处理agent_thought事件中的文档链接
+                // 处理 agent_thought：优先作为 thinking 通道输出，并附带可解析附件
                 if (data.event === 'agent_thought' && data.thought) {
                   console.log('[Dify Chat] 检查agent_thought中的文档链接:', data.thought);
 
-                  // 检查thought中的文档下载链接
+                  const thoughtText = toSafeText(data.thought);
+                  const parsedThought = enableThinking ? extractThinkPayloadFromText(thoughtText) : { thinking: '', answer: thoughtText, hasThinkMarker: false };
+                  const thoughtHasCompleteThink = parsedThought.hasThinkMarker && hasCompleteThinkSegment(thoughtText);
+                  const thinkingText = enableThinking
+                    ? (parsedThought.hasThinkMarker
+                      ? (thoughtHasCompleteThink ? parsedThought.thinking : '')
+                      : (parsedThought.thinking || sanitizeThinkText(thoughtText)))
+                    : '';
+
+                  // 检查 thought 中的文档下载链接
                   const attachments: any[] = [];
                   let match;
 
-                  // 1. 检测Markdown格式的链接 [filename](url)
+                  // 1. 检测 Markdown 格式链接 [filename](url)
                   const markdownDocRegex = /\[([^\]]+\.(?:docx?|xlsx?|pptx?|pdf))\]\((https?:\/\/[^\s\)]+)\)/gi;
-                  while ((match = markdownDocRegex.exec(data.thought)) !== null) {
+                  while ((match = markdownDocRegex.exec(thoughtText)) !== null) {
                     const fileName = match[1];
                     const fileUrl = match[2];
                     const fileExtension = fileName.split('.').pop()?.toLowerCase();
@@ -590,9 +673,9 @@ export async function POST(req: NextRequest) {
                     });
                   }
 
-                  // 2. 检测纯文本格式的文档链接 (Dify格式)
+                  // 2. 检测纯文本格式链接
                   const plainDocRegex = /(https?:\/\/[^\s]+\.(?:docx?|xlsx?|pptx?|pdf))/gi;
-                  while ((match = plainDocRegex.exec(data.thought)) !== null) {
+                  while ((match = plainDocRegex.exec(thoughtText)) !== null) {
                     const fileUrl = match[1];
                     const fileName = fileUrl.split('/').pop() || 'document';
                     const fileExtension = fileName.split('.').pop()?.toLowerCase();
@@ -621,10 +704,14 @@ export async function POST(req: NextRequest) {
                     });
                   }
 
-                  // 如果找到了文档链接，发送包含附件的消息
-                  if (attachments.length > 0) {
-                    console.log('[Dify Chat] 找到文档链接，发送附件:', attachments);
-
+                  // agent_thought 优先给前端 thinking 渠道（按智能体开关）
+                  if (thinkingText || attachments.length > 0) {
+                    let thinkingDelta = '';
+                    if (thinkingText) {
+                      const thinkingAppend = appendStreamDelta(streamedThinkingBuffer, thinkingText);
+                      streamedThinkingBuffer = thinkingAppend.next;
+                      thinkingDelta = thinkingAppend.delta;
+                    }
                     const thoughtFormat = {
                       id: data.message_id || 'dify-msg',
                       object: 'chat.completion.chunk',
@@ -634,16 +721,18 @@ export async function POST(req: NextRequest) {
                       choices: [{
                         index: 0,
                         delta: {
-                          content: '',
-                          attachments: attachments
+                          ...(enableThinking && thinkingDelta ? { thinking: thinkingDelta } : {}),
+                          ...(attachments.length > 0 ? { attachments } : {})
                         },
                         finish_reason: null
                       }]
                     };
 
-                    controller.enqueue(
-                      new TextEncoder().encode(`data: ${JSON.stringify(thoughtFormat)}\n\n`)
-                    );
+                    if ((enableThinking && thinkingDelta) || attachments.length > 0) {
+                      controller.enqueue(
+                        new TextEncoder().encode(`data: ${JSON.stringify(thoughtFormat)}\n\n`)
+                      );
+                    }
                   }
                 }
 
@@ -700,28 +789,68 @@ export async function POST(req: NextRequest) {
                   return; // 错误处理完成，不继续处理其他事件
                 }
 
-                // 处理workflow_finished事件，发送最终答案
-                if (data.event === 'workflow_finished' && data.outputs) {
-                  console.log('[Dify Chat] workflow_finished事件，outputs:', data.outputs);
+                // 处理 workflow_finished：兼容 outputs 路径并拆分 THINK/ANSWER
+                if (data.event === 'workflow_finished' && resolveWorkflowOutputs(data)) {
+                  const workflowOutputs = resolveWorkflowOutputs(data);
+                  console.log('[Dify Chat] workflow_finished事件，outputs:', workflowOutputs);
 
-                  // 尝试从outputs中提取答案
-                  let finalAnswer = '';
-                  if (typeof data.outputs === 'object') {
-                    finalAnswer = data.outputs.answer || data.outputs.result || data.outputs.output || JSON.stringify(data.outputs);
+                  const rawFinalAnswer = resolveWorkflowAnswer(data);
+                  const extracted = enableThinking
+                    ? extractThinkPayloadFromText(rawFinalAnswer)
+                    : { thinking: '', answer: rawFinalAnswer, hasThinkMarker: false };
+                  console.log('[Dify Chat] workflow THINK拆分结果:', {
+                    hasThinkMarker: extracted.hasThinkMarker,
+                    thinkingLen: extracted.thinking.length,
+                    answerLen: extracted.answer.length,
+                    thinkingPreview: toSafeText(extracted.thinking).slice(0, 120),
+                    answerPreview: toSafeText(extracted.answer).slice(0, 120),
+                  });
+                  const conversationId = data.conversation_id || data.data?.conversation_id;
+                  const messageId = data.message_id || data.data?.message_id;
+
+                  let thinkingDelta = '';
+                  if (enableThinking && extracted.thinking) {
+                    const thinkingAppend = appendStreamDelta(streamedThinkingBuffer, extracted.thinking);
+                    streamedThinkingBuffer = thinkingAppend.next;
+                    thinkingDelta = thinkingAppend.delta;
                   }
 
-                  if (finalAnswer) {
-                    // 发送最终答案内容
-                    const answerFormat = {
-                      id: data.message_id || 'dify-msg',
+                  if (thinkingDelta) {
+                    const thinkingFormat = {
+                      id: messageId || 'dify-msg',
                       object: 'chat.completion.chunk',
                       created: Math.floor(Date.now() / 1000),
                       model: 'dify-agent',
-                      conversation_id: data.conversation_id,
+                      conversation_id: conversationId,
                       choices: [{
                         index: 0,
                         delta: {
-                          content: finalAnswer
+                          thinking: thinkingDelta
+                        },
+                        finish_reason: null
+                      }]
+                    };
+
+                    controller.enqueue(
+                      new TextEncoder().encode(`data: ${JSON.stringify(thinkingFormat)}\n\n`)
+                    );
+                  }
+
+                  const finalAnswer = extracted.hasThinkMarker ? extracted.answer : rawFinalAnswer;
+                  const answerAppend = appendStreamDelta(streamedAnswerBuffer, finalAnswer);
+                  streamedAnswerBuffer = answerAppend.next;
+                  const workflowAnswerToSend = answerAppend.delta;
+                  if (workflowAnswerToSend) {
+                    const answerFormat = {
+                      id: messageId || 'dify-msg',
+                      object: 'chat.completion.chunk',
+                      created: Math.floor(Date.now() / 1000),
+                      model: 'dify-agent',
+                      conversation_id: conversationId,
+                      choices: [{
+                        index: 0,
+                        delta: {
+                          content: workflowAnswerToSend
                         },
                         finish_reason: null
                       }]
@@ -730,18 +859,22 @@ export async function POST(req: NextRequest) {
                     controller.enqueue(
                       new TextEncoder().encode(`data: ${JSON.stringify(answerFormat)}\n\n`)
                     );
+                  } else if (finalAnswer) {
+                    console.log('[Dify Chat] workflow答案已在前序事件输出，跳过重复补发');
                   }
                 }
 
                 if (data.event === 'message_end' || data.event === 'agent_message_end' || data.event === 'workflow_finished') {
                   console.log('[Dify Chat] 结束事件:', data.event);
+                  const streamConversationId = data.conversation_id || data.data?.conversation_id;
+                  const streamMessageId = data.message_id || data.data?.message_id;
 
                   const endFormat = {
-                    id: data.message_id || 'dify-msg',
+                    id: streamMessageId || 'dify-msg',
                     object: 'chat.completion.chunk',
                     created: Math.floor(Date.now() / 1000),
                     model: 'dify-agent',
-                    conversation_id: data.conversation_id, // 包含conversation_id
+                    conversation_id: streamConversationId, // 包含conversation_id
                     choices: [{
                       index: 0,
                       delta: {},
@@ -777,26 +910,130 @@ export async function POST(req: NextRequest) {
         },
       });
     } else {
-      // 阻塞模式：直接返回完整响应
-      console.log("[Dify Chat] 处理阻塞响应");
+      // 阻塞模式：读取Dify的SSE并聚合成OpenAI格式返回（对外保持兼容）
+      console.log("[Dify Chat] 处理阻塞响应（聚合streaming）");
 
       try {
-        const data = await response.json();
-        console.log("[Dify Chat] 阻塞响应数据:", data);
+        const reader = response.body?.getReader();
+        if (!reader) {
+          throw new Error("无法读取响应流");
+        }
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let fullAnswer = "";
+        let conversationIdFromStream: string | undefined;
+        let messageIdFromStream: string | undefined;
+        let messageFiles: any[] = [];
+        let streamError: any | null = null;
+        let shouldStop = false;
+
+        try {
+          while (!shouldStop) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+
+            for (const line of lines) {
+              const trimmedLine = line.trim();
+              if (!trimmedLine.startsWith("data: ")) continue;
+
+              const dataStr = trimmedLine.slice(6).trim();
+              if (!dataStr || dataStr === "[DONE]") continue;
+
+              let data: any;
+              try {
+                data = JSON.parse(dataStr);
+              } catch {
+                continue;
+              }
+
+              if (data?.event === "error") {
+                streamError = data;
+                shouldStop = true;
+                break;
+              }
+
+              if (data?.event === "message" || data?.event === "agent_message") {
+                if (data?.answer !== undefined) {
+                  const answerChunk = typeof data.answer === "string" ? data.answer : String(data.answer);
+                  fullAnswer += answerChunk;
+                }
+
+                if (data?.conversation_id || data?.data?.conversation_id) {
+                  conversationIdFromStream = data?.conversation_id || data?.data?.conversation_id;
+                }
+                if (data?.message_id || data?.data?.message_id) {
+                  messageIdFromStream = data?.message_id || data?.data?.message_id;
+                }
+
+                if (Array.isArray(data?.files)) {
+                  messageFiles = data.files;
+                }
+              }
+
+              if (data?.event === "message_end" || data?.event === "agent_message_end" || data?.event === "workflow_finished") {
+                if (data?.event === "workflow_finished" && !fullAnswer) {
+                  const rawFinalAnswer = resolveWorkflowAnswer(data)
+                  const extracted = enableThinking
+                    ? extractThinkPayloadFromText(rawFinalAnswer)
+                    : { thinking: '', answer: rawFinalAnswer, hasThinkMarker: false }
+                  const finalAnswer = extracted.hasThinkMarker
+                    ? (extracted.answer || extracted.thinking)
+                    : rawFinalAnswer
+
+                  if (finalAnswer) {
+                    fullAnswer = finalAnswer
+                  }
+                }
+
+                if (data?.conversation_id || data?.data?.conversation_id) {
+                  conversationIdFromStream = data?.conversation_id || data?.data?.conversation_id;
+                }
+                if (data?.message_id || data?.data?.message_id) {
+                  messageIdFromStream = data?.message_id || data?.data?.message_id;
+                }
+                if (Array.isArray(data?.files)) {
+                  messageFiles = data.files;
+                }
+
+                shouldStop = true;
+                break;
+              }
+            }
+          }
+        } finally {
+          try {
+            await reader.cancel()
+          } catch {
+            // ignore
+          }
+          reader.releaseLock();
+        }
+
+        if (streamError) {
+          return NextResponse.json(
+            { error: `Dify API错误: ${streamError?.status || 400} - ${JSON.stringify(streamError)}` },
+            { status: streamError?.status || 400 }
+          );
+        }
 
         // 转换为OpenAI格式
         const openaiResponse = {
-          id: data.message_id || `dify-${Date.now()}`,
+          id: messageIdFromStream || `dify-${Date.now()}`,
           object: 'chat.completion',
           created: Math.floor(Date.now() / 1000),
           model: 'dify-agent',
-          conversation_id: data.conversation_id,
+          conversation_id: conversationIdFromStream,
           choices: [{
             index: 0,
             message: {
               role: 'assistant',
-              content: data.answer || '',
-              attachments: data.message_files || []
+              content: fullAnswer || '',
+              attachments: messageFiles || []
             },
             finish_reason: 'stop'
           }],

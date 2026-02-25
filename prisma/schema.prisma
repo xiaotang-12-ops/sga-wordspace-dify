@@ -112,6 +112,9 @@ model Agent {
   // 平台配置
   platform            AgentPlatform @default(DIFY)
   platformConfig      Json?         @map("platform_config") // 存储各平台的配置参数
+  loadingMessages     String[]      @default([]) @map("loading_messages") // 聊天等待状态文案（管理员自定义）
+  enableThinking      Boolean       @default(false) @map("enable_thinking") // 是否启用THINK思考流展示（按智能体配置）
+  thinkTokensPerSecond Int          @default(10) @map("think_tokens_per_second") // 思考流展示速度（token/s，按智能体配置）
 
   // 兼容性字段（逐步迁移）
   difyUrl             String?       @map("dify_url")

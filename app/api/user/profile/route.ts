@@ -36,14 +36,15 @@ const updateProfileSchema = z.object({
 
 // GET /api/user/profile - 获取个人信息
 export const GET = withAuth(async (request) => {
+  const user = request.user!
   try {
-    const user = request.user!
     console.log('API: 获取用户信息，JWT用户:', user)
 
     // 获取用户详细信息
     const userProfile = await prisma.user.findUnique({
       where: {
-        userId: user.userId, // 使用userId而不是id
+        // JWT 里的 userId 存的是数据库主键 User.id（见 /api/auth/login），这里必须按 id 查询
+        id: user.userId,
       },
       select: {
         id: true,

@@ -21,7 +21,8 @@ services:
       - app-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      # 避免容器内 localhost 优先解析到 ::1 导致连接被拒绝
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/health"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -178,7 +179,8 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.25.0.0/16
+        # 避免与本机其他项目网络（如 frp_default: 172.25.0.0/16）冲突
+        - subnet: 172.29.0.0/16
 
 # ===========================================
 # 中国网络优化说明

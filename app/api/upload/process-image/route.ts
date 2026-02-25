@@ -1,8 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { writeFile, mkdir } from 'fs/promises'
+import { mkdir } from 'fs/promises'
 import { join } from 'path'
 import { existsSync } from 'fs'
-import sharp from 'sharp'
+
+type SharpFactory = (typeof import('sharp')) extends { default: infer DefaultExport }
+  ? DefaultExport
+  : any
+
+let cachedSharp: SharpFactory | null | undefined
+
+async function getSharp(): Promise<SharpFactory | null> {
+  if (cachedSharp !== undefined) return cachedSharp
+
+  try {
+    const sharpModule = (await import('sharp')) as any
+    const sharpFactory = (sharpModule as any).default ?? sharpModule
+
+    if (typeof sharpFactory !== 'function') {
+      throw new Error('sharp 模块导出异常，无法作为函数调用')
+    }
+
+    cachedSharp = sharpFactory as SharpFactory
+  } catch (error) {
+    console.error('加载 sharp 失败:', error)
+    cachedSharp = null
+  }
+
+  return cachedSharp
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -49,6 +74,19 @@ export async function POST(request: NextRequest) {
     // 获取文件buffer
     const bytes = await file.arrayBuffer()
     const buffer = Buffer.from(bytes)
+
+    const sharp = await getSharp()
+    if (!sharp) {
+      return NextResponse.json(
+        {
+          error: {
+            code: 'SHARP_UNAVAILABLE',
+            message: '图片处理服务暂不可用（sharp 依赖加载失败），请联系管理员重建镜像或稍后重试',
+          },
+        },
+        { status: 500 }
+      )
+    }
 
     try {
       // 获取原始图片信息

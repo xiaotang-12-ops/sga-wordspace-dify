@@ -2,9 +2,11 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import {
   Send,
   StopCircle,
@@ -20,10 +22,18 @@ import {
   Bot,
   User,
   ArrowLeft,
+  ArrowDown,
   Edit3,
   Check,
+  MoreHorizontal,
   MoreVertical,
-  Copy
+  Copy,
+  Clock,
+  RotateCcw,
+  Menu,
+  ChevronDown,
+  ChevronUp,
+  Loader2
 } from "lucide-react"
 import { nanoid } from 'nanoid'
 import { marked } from 'marked'
@@ -160,7 +170,285 @@ const TypewriterEffect: React.FC<TypewriterEffectProps> = ({ content, speed = 30
 }
 
 // 加载动画组件
-const TypingIndicator = ({ duration = 0 }: { duration?: number }) => {
+const DEFAULT_TYPING_MESSAGES = [
+  '正在思考中...',
+  '正在分析问题...',
+  '正在整理答案，请稍等...',
+]
+
+const DEFAULT_THINK_SPEED_TPS = 10
+const MIN_THINK_SPEED_TPS = 1
+const MAX_THINK_SPEED_TPS = 100
+
+const clampThinkSpeed = (value: number): number => {
+  if (!Number.isFinite(value)) return DEFAULT_THINK_SPEED_TPS
+  return Math.min(MAX_THINK_SPEED_TPS, Math.max(MIN_THINK_SPEED_TPS, Math.round(value)))
+}
+
+const THINK_OPEN_REGEX = /[\[【]\s*(?:THINK|思考|开始思考)\s*[\]】]/i
+const THINK_OPEN_REGEX_GLOBAL = /[\[【]\s*(?:THINK|思考|开始思考)\s*[\]】]/gi
+const THINK_CLOSE_REGEX = /[\[【]\s*\/\s*(?:THINK|思考)\s*[\]】]|[\[【]\s*(?:结束思考)\s*[\]】]/i
+const ANSWER_OPEN_REGEX = /\[(?:ANSWER|答复|最终回答)\]|【(?:ANSWER|答复|最终回答)】/i
+const ANSWER_CLOSE_REGEX = /\[\/(?:ANSWER|答复|最终回答)\]|【\/(?:ANSWER|答复|最终回答)】/i
+
+const sanitizeThinkingText = (rawText: string): string => {
+  const safeText = toText(rawText, '')
+  return safeText
+    .replace(/<\s*\/?\s*think\s*>/gi, '')
+    .replace(/[\[【]\s*(?:THINK|思考|开始思考)\s*[\]】]/gi, '')
+    .replace(/[\[【]\s*\/\s*(?:THINK|思考)\s*[\]】]/gi, '')
+    .replace(/[\[【]\s*(?:结束思考)\s*[\]】]/gi, '')
+    .trim()
+}
+
+const mergeStreamText = (currentText: string, incomingText: string): string => {
+  const current = toText(currentText, '')
+  const incoming = toText(incomingText, '')
+
+  if (!incoming) return current
+  if (!current) return incoming
+  if (incoming === current) return current
+
+  // 兼容“累计全量”模式：incoming 是 current 的完整扩展
+  if (incoming.startsWith(current)) return incoming
+
+  // 兼容“重复片段重发”模式：incoming 恰好是 current 末尾，直接忽略
+  if (current.endsWith(incoming)) return current
+
+  const maxOverlap = Math.min(current.length, incoming.length)
+  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+    if (current.slice(-overlap) === incoming.slice(0, overlap)) {
+      return `${current}${incoming.slice(overlap)}`
+    }
+  }
+
+  return `${current}${incoming}`
+}
+
+const mergeThinkingContent = (currentThinking: string, incomingThinking: string): string => {
+  const current = sanitizeThinkingText(currentThinking)
+  const incoming = sanitizeThinkingText(incomingThinking)
+  return mergeStreamText(current, incoming).trim()
+}
+
+const tryExtractBetweenMarkers = (rawText: string, openRegex: RegExp, closeRegex: RegExp): { value: string, rest: string } | null => {
+  const openMatch = openRegex.exec(rawText)
+  if (!openMatch || openMatch.index < 0) return null
+
+  const openStart = openMatch.index
+  const openEnd = openStart + openMatch[0].length
+  const remaining = rawText.slice(openEnd)
+  const closeMatch = closeRegex.exec(remaining)
+  if (!closeMatch || closeMatch.index < 0) return null
+
+  const closeStart = openEnd + closeMatch.index
+  const closeEnd = closeStart + closeMatch[0].length
+
+  return {
+    value: rawText.slice(openEnd, closeStart).trim(),
+    rest: `${rawText.slice(0, openStart)} ${rawText.slice(closeEnd)}`.trim()
+  }
+}
+
+const extractThinkingAndAnswer = (rawText: string): { thinking: string, answer: string } => {
+  const safeRaw = toText(rawText, '').trim()
+  if (!safeRaw) return { thinking: '', answer: '' }
+
+  // 1) 优先处理成对标记：[THINK]...[/THINK]
+  const thinkPair = tryExtractBetweenMarkers(safeRaw, THINK_OPEN_REGEX, THINK_CLOSE_REGEX)
+  if (thinkPair) {
+    const answerPair = tryExtractBetweenMarkers(thinkPair.rest, /\[(?:ANSWER|答复|最终回答)\]|【(?:ANSWER|答复|最终回答)】/i, /\[\/(?:ANSWER|答复|最终回答)\]|【\/(?:ANSWER|答复|最终回答)】/i)
+    return {
+      thinking: sanitizeThinkingText(thinkPair.value),
+      answer: toText(answerPair?.value || thinkPair.rest, '').trim()
+    }
+  }
+
+  // 2) 双开标记：[THINK]... [THINK] ...（兼容大小写、空格、全角）
+  THINK_OPEN_REGEX_GLOBAL.lastIndex = 0
+  const repeatedThinkMatches = [...safeRaw.matchAll(THINK_OPEN_REGEX_GLOBAL)]
+  if (repeatedThinkMatches.length >= 2) {
+    const first = repeatedThinkMatches[0]
+    const second = repeatedThinkMatches[1]
+    const firstEnd = (first.index || 0) + first[0].length
+    const secondStart = second.index || 0
+    const secondEnd = secondStart + second[0].length
+
+    return {
+      thinking: sanitizeThinkingText(safeRaw.slice(firstEnd, secondStart)),
+      answer: toText(safeRaw.slice(secondEnd), '').trim()
+    }
+  }
+
+  // 3) 只有一个 THINK 标记时，视为思考流进行中（第二个 THINK 可能还在后续分片）
+  const singleThinkMatch = THINK_OPEN_REGEX.exec(safeRaw)
+  if (singleThinkMatch && singleThinkMatch.index >= 0) {
+    const start = singleThinkMatch.index + singleThinkMatch[0].length
+    return {
+      thinking: sanitizeThinkingText(safeRaw.slice(start)),
+      answer: ''
+    }
+  }
+
+  // 4) 只有 ANSWER 标记时，提取答案
+  const answerPairOnly = tryExtractBetweenMarkers(safeRaw, ANSWER_OPEN_REGEX, ANSWER_CLOSE_REGEX)
+  if (answerPairOnly) {
+    return { thinking: '', answer: toText(answerPairOnly.value, '').trim() }
+  }
+
+  return { thinking: '', answer: safeRaw }
+}
+
+const hasCompleteThinkSegment = (rawText: string): boolean => {
+  const safeRaw = toText(rawText, '')
+  if (!safeRaw) return false
+  if (THINK_CLOSE_REGEX.test(safeRaw)) return true
+  THINK_OPEN_REGEX_GLOBAL.lastIndex = 0
+  const openMatches = [...safeRaw.matchAll(THINK_OPEN_REGEX_GLOBAL)]
+  return openMatches.length >= 2
+}
+
+const ThinkingStreamPreview = ({
+  content,
+  tokensPerSecond,
+  animate,
+  showPendingAnswer,
+  pendingAnswerText,
+  onAnimationDone,
+}: {
+  content: string
+  tokensPerSecond: number
+  animate: boolean
+  showPendingAnswer?: boolean
+  pendingAnswerText?: string
+  onAnimationDone?: () => void
+}) => {
+  const safeContent = sanitizeThinkingText(content)
+  const [displayLength, setDisplayLength] = useState(animate ? 0 : safeContent.length)
+  const [isCollapsed, setIsCollapsed] = useState(false)
+  const [hasManualToggle, setHasManualToggle] = useState(false)
+  const isAnimating = animate && displayLength < safeContent.length
+  const animationDoneRef = useRef(false)
+
+  const COLLAPSE_THRESHOLD = 180
+  const COLLAPSED_PREVIEW_LENGTH = 140
+
+  useEffect(() => {
+    if (!safeContent) {
+      setDisplayLength(0)
+      return
+    }
+
+    if (!animate) {
+      setDisplayLength(safeContent.length)
+      return
+    }
+
+    setDisplayLength(prev => Math.min(prev, safeContent.length))
+  }, [safeContent, animate])
+
+  useEffect(() => {
+    if (!safeContent || !isAnimating) return
+
+    animationDoneRef.current = false
+    const cps = Math.max(1, clampThinkSpeed(tokensPerSecond))
+    const intervalMs = Math.max(16, Math.floor(1000 / cps))
+    const timer = setInterval(() => {
+      setDisplayLength(prev => (prev < safeContent.length ? prev + 1 : prev))
+    }, intervalMs)
+
+    return () => clearInterval(timer)
+  }, [safeContent, tokensPerSecond, isAnimating])
+
+  useEffect(() => {
+    if (!animate || !safeContent) return
+    if (isAnimating) return
+    if (displayLength < safeContent.length) return
+    if (animationDoneRef.current) return
+
+    animationDoneRef.current = true
+    onAnimationDone?.()
+  }, [animate, safeContent, isAnimating, displayLength, onAnimationDone])
+
+  const visibleContent = safeContent.slice(0, displayLength)
+  const canCollapse = visibleContent.length > COLLAPSE_THRESHOLD
+
+  useEffect(() => {
+    if (!canCollapse) {
+      setIsCollapsed(false)
+      setHasManualToggle(false)
+      return
+    }
+
+    if (isAnimating) {
+      setIsCollapsed(false)
+      return
+    }
+
+    if (!hasManualToggle) {
+      setIsCollapsed(true)
+    }
+  }, [canCollapse, isAnimating, hasManualToggle])
+
+  if (!safeContent) return null
+
+  const previewText = visibleContent.length > COLLAPSED_PREVIEW_LENGTH
+    ? `${visibleContent.slice(0, COLLAPSED_PREVIEW_LENGTH)}...`
+    : visibleContent
+  const renderText = isCollapsed ? previewText : visibleContent
+
+  return (
+    <div className="mb-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+      <div className="mb-1 flex items-center justify-between">
+        <div className="text-xs font-medium text-amber-700">思考过程</div>
+        <div className="flex items-center gap-2">
+          {Boolean(showPendingAnswer) && (
+            <div className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[11px] text-amber-800">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>{toText(pendingAnswerText, '正在查询数据，请稍等...')}</span>
+            </div>
+          )}
+          {canCollapse && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-xs text-amber-700 hover:text-amber-900"
+              onClick={() => {
+                setHasManualToggle(true)
+                setIsCollapsed(prev => !prev)
+              }}
+            >
+              {isCollapsed ? (
+                <>
+                  展开
+                  <ChevronDown className="h-3 w-3" />
+                </>
+              ) : (
+                <>
+                  收起
+                  <ChevronUp className="h-3 w-3" />
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="whitespace-pre-wrap text-sm leading-6 text-amber-900">
+        {renderText}
+      </div>
+    </div>
+  )
+}
+
+const normalizeTypingMessages = (rawMessages: unknown): string[] => {
+  if (!rawMessages || !Array.isArray(rawMessages)) return []
+  return Array.from(new Set(
+    rawMessages
+      .map(item => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean)
+  ))
+}
+
+const TypingIndicator = ({ customMessages = [] }: { customMessages?: string[] }) => {
   const [elapsed, setElapsed] = useState(0)
 
   useEffect(() => {
@@ -173,15 +461,10 @@ const TypingIndicator = ({ duration = 0 }: { duration?: number }) => {
   }, [])
 
   const getStatusText = () => {
-    if (elapsed < 10) return '正在思考中...'
-    if (elapsed < 30) return '正在分析问题...'
-    if (elapsed < 60) return '正在处理复杂任务...'
-    if (elapsed < 120) return '任务处理中，请稍候...'
-    if (elapsed < 180) return '复杂任务处理中，请耐心等待...'
-    if (elapsed < 300) return '处理时间较长，请继续等待...'
-    if (elapsed < 420) return '正在处理复杂工具调用...'
-    if (elapsed < 540) return '即将完成，请稍候...'
-    return '处理时间超长，可能遇到复杂问题...'
+    const messages = normalizeTypingMessages(customMessages)
+    const finalMessages = messages.length > 0 ? messages : DEFAULT_TYPING_MESSAGES
+    const index = Math.floor(elapsed / 6) % finalMessages.length
+    return finalMessages[index]
   }
 
   return (
@@ -250,21 +533,31 @@ const JsonResponseRenderer: React.FC<{ content: string, agentConfig?: any, attac
 
 // 解析JSON格式的回复内容
 const parseJsonResponse = (content: string) => {
-  try {
-    // 先清理可能的多余空白字符
-    const trimmedContent = content.trim()
+  const trimmedContent = content.trim()
+  const looksLikeJson = trimmedContent.startsWith('{') || trimmedContent.startsWith('[')
+  const isDev = process.env.NODE_ENV === 'development'
 
+  // 明显不是 JSON 形态的文本，直接跳过解析，避免控制台噪音
+  if (!looksLikeJson) {
+    return { isJsonResponse: false, content }
+  }
+
+  try {
     // 尝试解析JSON
     const parsed = JSON.parse(trimmedContent)
 
-    console.log('[parseJsonResponse] 解析结果:', parsed)
+    if (isDev) {
+      console.log('[parseJsonResponse] 解析结果:', parsed)
+    }
 
     // 检查是否是action格式
     if (parsed.action && parsed.action_input) {
-      console.log('[parseJsonResponse] 检测到JSON格式回复:', {
-        action: parsed.action,
-        contentLength: parsed.action_input.length
-      })
+      if (isDev) {
+        console.log('[parseJsonResponse] 检测到JSON格式回复:', {
+          action: parsed.action,
+          contentLength: parsed.action_input.length
+        })
+      }
 
       return {
         isJsonResponse: true,
@@ -276,8 +569,10 @@ const parseJsonResponse = (content: string) => {
 
     return { isJsonResponse: false, content }
   } catch (error) {
-    // 如果不是有效的JSON，返回原内容
-    console.log('[parseJsonResponse] 不是有效JSON，使用原内容')
+    // 仅在开发环境提示解析异常，避免生产环境刷屏
+    if (isDev) {
+      console.warn('[parseJsonResponse] JSON解析失败，已回退为普通文本', error)
+    }
     return { isJsonResponse: false, content }
   }
 }
@@ -366,9 +661,6 @@ const EnhancedMessageContent: React.FC<EnhancedMessageContentProps> = ({ content
   // 确保content是字符串
   const safeContent = toText(content, '')
 
-  console.log('[EnhancedMessageContent] 输入content:', content, typeof content)
-  console.log('[EnhancedMessageContent] safeContent:', safeContent, typeof safeContent)
-
   // 复制代码到剪贴板
   const copyToClipboard = async (text: string, id: string) => {
     try {
@@ -418,8 +710,6 @@ const EnhancedMessageContent: React.FC<EnhancedMessageContentProps> = ({ content
     ;(window as any).copyCode = copyToClipboard
   }, [])
 
-  console.log('[EnhancedMessageContent] 使用自定义渲染器处理Dify图片URL')
-
   // 自定义渲染器，处理Dify的相对路径图片URL
   const renderer = new marked.Renderer()
 
@@ -443,7 +733,6 @@ const EnhancedMessageContent: React.FC<EnhancedMessageContentProps> = ({ content
     })
 
     if (existsAsAttachment) {
-      console.log('[EnhancedMessageContent] 图片已作为附件存在，跳过Markdown渲染:', href)
       return '' // 不渲染，避免双重显示
     }
 
@@ -457,14 +746,6 @@ const EnhancedMessageContent: React.FC<EnhancedMessageContentProps> = ({ content
         const fullImageUrl = `${difyBaseUrl}${href}`
         // 使用代理访问图片，避免认证问题，并传递API Key
         imageSrc = `/api/proxy-image?url=${encodeURIComponent(fullImageUrl)}&apiKey=${encodeURIComponent(agentConfig.difyKey || '')}`
-
-        console.log('[EnhancedMessageContent] 转换Dify图片URL:', {
-          original: href,
-          fullImageUrl: fullImageUrl,
-          proxyImageUrl: imageSrc,
-          agentDifyUrl: agentConfig.difyUrl,
-          difyBaseUrl: difyBaseUrl
-        })
       }
     }
 
@@ -489,7 +770,6 @@ const EnhancedMessageContent: React.FC<EnhancedMessageContentProps> = ({ content
       })
 
       if (existsAsAttachment) {
-        console.log('[EnhancedMessageContent] 图片链接已作为附件存在，跳过渲染:', href)
         return '' // 不渲染，避免重复显示
       }
     }
@@ -784,6 +1064,8 @@ interface Message {
   id: string
   role: 'user' | 'assistant'
   content: string
+  thinkingContent?: string
+  shouldAnimateThinking?: boolean
   timestamp: number
   isStreaming?: boolean
   attachments?: FileAttachment[]
@@ -800,6 +1082,7 @@ interface ChatSession {
   isHistory?: boolean
   agentName?: string
   agentAvatar?: string
+  originalCreatedAt?: string  // 保存原始创建时间，用于历史会话日期分组
 }
 
 interface DifyHistoryConversation {
@@ -828,9 +1111,73 @@ interface AgentConfig {
   difyUrl: string
   difyKey: string
   userId: string
+  loadingMessages?: string[]
+  enableThinking?: boolean
+  thinkTokensPerSecond?: number
   userAvatar?: string
   agentAvatar?: string
 }
+
+// ==================== 日期分组工具函数 ====================
+const getDateGroup = (timestamp: number | string): string => {
+  const now = new Date()
+  let ts = typeof timestamp === 'string' ? parseInt(timestamp) : timestamp
+
+  // 处理秒级时间戳（转换为毫秒）
+  if (ts < 10000000000) {
+    ts = ts * 1000
+  }
+
+  const date = new Date(ts)
+  if (isNaN(date.getTime())) return '更早'
+
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000)
+  const weekAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000)
+  const monthAgo = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000)
+
+  if (date >= today) return '今天'
+  if (date >= yesterday) return '昨天'
+  if (date >= weekAgo) return '最近7天'
+  if (date >= monthAgo) return '最近30天'
+  return '更早'
+}
+
+interface DateGroupedConversations {
+  [key: string]: DifyHistoryConversation[]
+}
+
+const groupConversationsByDate = (conversations: DifyHistoryConversation[]): DateGroupedConversations => {
+  const groups: DateGroupedConversations = {}
+  const order = ['今天', '昨天', '最近7天', '最近30天', '更早']
+
+  conversations.forEach(conv => {
+    const group = getDateGroup(conv.created_at)
+    if (!groups[group]) {
+      groups[group] = []
+    }
+    groups[group].push(conv)
+  })
+
+  // 按定义的顺序返回，并对每个分组内的对话按时间排序（最新的在前）
+  const orderedGroups: DateGroupedConversations = {}
+  order.forEach(key => {
+    if (groups[key]) {
+      // 按created_at降序排序，确保无论对话是否已加载，顺序都一致
+      orderedGroups[key] = groups[key].sort((a, b) => {
+        let timeA = Number(a.created_at) || 0
+        let timeB = Number(b.created_at) || 0
+        // 如果是秒级时间戳，转换为毫秒级以便比较
+        if (timeA < 10000000000) timeA = timeA * 1000
+        if (timeB < 10000000000) timeB = timeB * 1000
+        return timeB - timeA  // 降序，最新的在前
+      })
+    }
+  })
+
+  return orderedGroups
+}
+// ==================== 日期分组工具函数结束 ====================
 
 interface EnhancedChatWithSidebarProps {
   agentName: string
@@ -855,12 +1202,7 @@ export default function EnhancedChatWithSidebar({
   const [sessions, setSessions] = useState<ChatSession[]>([{
     id: 'default',
     title: '新对话',
-    messages: [{
-      id: '1',
-      role: 'assistant' as const,
-      content: `你好！我是${String(safeAgentName)}。`,
-      timestamp: Date.now()
-    }],
+    messages: [],
     lastUpdate: new Date()
   }])
   
@@ -872,6 +1214,8 @@ export default function EnhancedChatWithSidebar({
   const [requestStartTime, setRequestStartTime] = useState<number | null>(null)
   const [attachments, setAttachments] = useState<FileAttachment[]>([])
   const [isUploading, setIsUploading] = useState(false)
+  const isThinkingEnabled = Boolean(agentConfig?.enableThinking)
+  const thinkSpeedTps = clampThinkSpeed(Number(agentConfig?.thinkTokensPerSecond ?? DEFAULT_THINK_SPEED_TPS))
 
   // 监控请求时间，提供用户反馈
   useEffect(() => {
@@ -914,8 +1258,14 @@ export default function EnhancedChatWithSidebar({
   const messageCacheRef = useRef<MessageCache>({})
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const difyClientRef = useRef<EnhancedDifyClient | null>(null)
+
+  // 智能滚动状态：检测用户是否正在查看历史消息
+  const [isUserScrolling, setIsUserScrolling] = useState(false)
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false)
+  const isNearBottomRef = useRef(true)
 
   const currentSession = sessions.find(s => s.id === currentSessionId)
   const actualAgentAvatar = agentConfig?.agentAvatar || agentAvatar
@@ -1171,15 +1521,30 @@ export default function EnhancedChatWithSidebar({
 
   // 创建新会话
   const createNewSession = () => {
+    // 检查是否已存在空的新对话（非历史对话且没有消息）
+    const existingEmptySession = sessions.find(s => !s.isHistory && s.messages.length === 0)
+
+    if (existingEmptySession) {
+      // 如果已存在空对话，直接跳转到该对话
+      if (currentSessionId !== existingEmptySession.id) {
+        setCurrentSessionId(existingEmptySession.id)
+        // 重置DifyClient的conversation_id
+        if (difyClientRef.current) {
+          difyClientRef.current.setConversationId(null)
+        }
+        setInput('')
+        setAttachments([])
+        toast.info('已跳转到新对话')
+      } else {
+        toast.info('当前已是新对话，请直接开始聊天')
+      }
+      return
+    }
+
     const newSession: ChatSession = {
       id: nanoid(),
       title: '新对话',
-      messages: [{
-        id: nanoid(),
-        role: 'assistant',
-        content: `你好！我是${String(safeAgentName)}。`,
-        timestamp: Date.now()
-      }],
+      messages: [],
       lastUpdate: new Date(),
       conversationId: '' // 新会话没有conversation_id
     }
@@ -1437,7 +1802,8 @@ export default function EnhancedChatWithSidebar({
         difyConversationId: historyConv.id,
         isHistory: true,
         agentName: safeAgentName,
-        agentAvatar: actualAgentAvatar
+        agentAvatar: actualAgentAvatar,
+        originalCreatedAt: historyConv.created_at  // 保存原始创建时间，用于日期分组
       }
 
       // 添加到会话列表并切换到该会话
@@ -1467,6 +1833,46 @@ export default function EnhancedChatWithSidebar({
       fetchHistoryConversations()
     }
   }, [agentConfig?.difyUrl, agentConfig?.difyKey, fetchHistoryConversations])
+
+  // 删除当前会话（未关联Dify的本地会话）
+  const deleteSession = (sessionId: string) => {
+    // 获取要删除的会话
+    const sessionToDelete = sessions.find(s => s.id === sessionId)
+    if (!sessionToDelete) return
+
+    // 如果会话有difyConversationId，使用deleteHistoryConversation
+    if (sessionToDelete.difyConversationId) {
+      requestDeleteHistoryConversation(sessionToDelete.difyConversationId, sessionToDelete.title)
+      return
+    }
+
+    // 确认删除
+    const confirmDelete = confirm(`确定要删除会话「${sessionToDelete.title}」吗？`)
+    if (!confirmDelete) return
+
+    // 从本地会话列表中移除
+    setSessions(prev => prev.filter(s => s.id !== sessionId))
+
+    // 如果删除的是当前选中的会话，切换到其他会话
+    if (currentSessionId === sessionId) {
+      const remainingSessions = sessions.filter(s => s.id !== sessionId && !s.isHistory)
+      if (remainingSessions.length > 0) {
+        setCurrentSessionId(remainingSessions[0].id)
+      } else {
+        // 如果没有其他当前会话，创建一个新的
+        const newSession: ChatSession = {
+          id: `session-${Date.now()}`,
+          title: '新对话',
+          messages: [],
+          lastUpdate: new Date()
+        }
+        setSessions(prev => [...prev.filter(s => s.id !== sessionId), newSession])
+        setCurrentSessionId(newSession.id)
+      }
+    }
+
+    toast.success('会话已删除')
+  }
 
   // 删除历史对话
   const deleteHistoryConversation = async (conversationId: string) => {
@@ -1500,6 +1906,22 @@ export default function EnhancedChatWithSidebar({
       console.error('删除历史对话失败:', error)
       toast.error('删除历史对话失败')
     }
+  }
+
+  const requestDeleteHistoryConversation = async (conversationId: string | undefined, title?: string) => {
+    if (!conversationId) {
+      toast.error('缺少会话ID，无法删除')
+      return
+    }
+
+    const safeTitle = title?.trim() || '未命名对话'
+
+    const secondConfirm = confirm(
+      `再次确认：历史对话「${safeTitle}」将被永久删除，确定继续吗？`
+    )
+    if (!secondConfirm) return
+
+    await deleteHistoryConversation(conversationId)
   }
 
   // 重命名历史对话
@@ -1543,13 +1965,22 @@ export default function EnhancedChatWithSidebar({
     setEditingTitle(currentTitle)
   }
 
-  const saveRename = () => {
+  const saveRename = async () => {
     if (editingSessionId && editingTitle.trim()) {
-      setSessions(prev => prev.map(session =>
-        session.id === editingSessionId
-          ? { ...session, title: editingTitle.trim() }
-          : session
-      ))
+      const session = sessions.find(s => s.id === editingSessionId)
+
+      if (session?.difyConversationId) {
+        // 有Dify会话ID，调用API保存到后端
+        await renameHistoryConversation(session.difyConversationId, editingTitle.trim())
+      } else {
+        // 本地新会话（还没有difyConversationId），只更新本地状态
+        setSessions(prev => prev.map(s =>
+          s.id === editingSessionId
+            ? { ...s, title: editingTitle.trim() }
+            : s
+        ))
+        toast.success('会话已重命名')
+      }
     }
     setEditingSessionId(null)
     setEditingTitle('')
@@ -1560,14 +1991,50 @@ export default function EnhancedChatWithSidebar({
     setEditingTitle('')
   }
 
-  // 基础函数
-  const scrollToBottom = () => {
+  // 智能滚动函数：滚动到底部
+  const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }
+  }, [])
 
+  // 检测滚动位置，判断用户是否在底部附近
+  const handleScroll = useCallback(() => {
+    const container = scrollContainerRef.current
+    if (!container) return
+
+    const { scrollTop, scrollHeight, clientHeight } = container
+    const distanceFromBottom = scrollHeight - scrollTop - clientHeight
+
+    // 只有滚动到最底部（距离<10px）才认为在底部，恢复自动滚动
+    const atBottom = distanceFromBottom < 10
+
+    if (atBottom) {
+      // 滑到最底部了，恢复自动滚动
+      setIsUserScrolling(false)
+      setShowScrollToBottom(false)
+    } else {
+      // 不在底部，停止自动滚动
+      setIsUserScrolling(true)
+      // 距离底部超过100px才显示"回到底部"按钮
+      setShowScrollToBottom(distanceFromBottom > 100)
+    }
+
+    isNearBottomRef.current = atBottom
+  }, [])
+
+  // 强制滚动到底部（用于"回到底部"按钮）
+  const forceScrollToBottom = useCallback(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    setShowScrollToBottom(false)
+    setIsUserScrolling(false)
+    isNearBottomRef.current = true
+  }, [])
+
+  // 消息变化时智能滚动：只有用户在底部时才自动滚动
   useEffect(() => {
+    // 如果用户正在查看历史消息（往上滑了），不自动滚动
+    if (isUserScrolling) return
     scrollToBottom()
-  }, [currentSession?.messages])
+  }, [currentSession?.messages, scrollToBottom, isUserScrolling])
 
   // 检测下载链接并生成文件附件
   const detectDownloadLinks = (content: string): FileAttachment[] => {
@@ -1629,12 +2096,20 @@ export default function EnhancedChatWithSidebar({
         baseURL: agentConfig.difyUrl,
         apiKey: agentConfig.difyKey,
         userId: agentConfig.userId,
+        enableThinking: Boolean(agentConfig.enableThinking),
+        thinkTokensPerSecond: clampThinkSpeed(Number(agentConfig.thinkTokensPerSecond ?? DEFAULT_THINK_SPEED_TPS)),
         autoGenerateName: true
       })
     } else {
       console.warn('[EnhancedChat] Agent配置不完整，无法初始化 Dify 客户端')
     }
-  }, [agentConfig?.difyUrl, agentConfig?.difyKey, agentConfig?.userId])
+  }, [
+    agentConfig?.difyUrl,
+    agentConfig?.difyKey,
+    agentConfig?.userId,
+    agentConfig?.enableThinking,
+    agentConfig?.thinkTokensPerSecond
+  ])
 
   // 发送消息
   const sendMessage = async () => {
@@ -1665,7 +2140,8 @@ export default function EnhancedChatWithSidebar({
       role: 'assistant',
       content: '',
       timestamp: Date.now(),
-      isStreaming: false // 阻塞模式不需要流式状态
+      shouldAnimateThinking: isThinkingEnabled,
+      isStreaming: true // 默认流式输出（与Dify一致）
     }
 
     // 更新会话
@@ -1684,11 +2160,15 @@ export default function EnhancedChatWithSidebar({
     setInput('')
     setAttachments([])
     setIsLoading(true)
-    setIsStreaming(false) // 阻塞模式不需要流式状态
+    setIsStreaming(true) // 开启流式状态
     setRequestStartTime(Date.now())
 
     try {
       let fullContent = ''
+      let fullThinkingContent = ''
+      let fullAnswerContent = ''
+      let fullRawAnswerStream = ''
+      let hasThinkingEventChunk = false
       let conversationId = currentSession.conversationId || currentSession.difyConversationId
 
       if (conversationId) {
@@ -1737,9 +2217,94 @@ export default function EnhancedChatWithSidebar({
       await difyClientRef.current.sendMessage(
         messageContent,
         (message: DifyStreamMessage) => {
-          console.log('[EnhancedChat] 收到阻塞消息:', message)
+          console.log('[EnhancedChat] 收到流式消息:', message)
 
-          // 阻塞模式只处理 complete 消息
+          // 优先更新会话ID（用于后续请求保持上下文）
+          if (message.conversationId) {
+            conversationId = message.conversationId
+          }
+
+          // 流式增量内容：实时更新UI
+          if (message.type === 'content') {
+            const chunk = typeof message.content === 'string' ? message.content : String(message.content)
+            fullRawAnswerStream = mergeStreamText(fullRawAnswerStream, chunk)
+
+            if (isThinkingEnabled) {
+              // 对 content 累积流做 THINK 拆分，避免 THINK 文本直接混入回答区
+              const extractedStream = extractThinkingAndAnswer(fullRawAnswerStream)
+              const hasCompleteThinkInStream = hasCompleteThinkSegment(fullRawAnswerStream)
+              if (!hasThinkingEventChunk && hasCompleteThinkInStream && extractedStream.thinking) {
+                fullThinkingContent = mergeThinkingContent(fullThinkingContent, extractedStream.thinking)
+              }
+
+              if (extractedStream.answer) {
+                fullAnswerContent = extractedStream.answer
+              } else if (!extractedStream.thinking) {
+                fullAnswerContent = fullRawAnswerStream
+              } else {
+                fullAnswerContent = ''
+              }
+            } else {
+              fullAnswerContent = mergeStreamText(fullAnswerContent, chunk)
+            }
+
+            fullContent = fullAnswerContent
+
+            setSessions(prev => prev.map(session =>
+              session.id === currentSessionId
+                ? {
+                    ...session,
+                    messages: session.messages.map(msg =>
+                      msg.id === assistantMessage.id
+                        ? {
+                            ...msg,
+                            content: fullAnswerContent,
+                            thinkingContent: fullThinkingContent || undefined,
+                            shouldAnimateThinking: (() => {
+                              const nextThinking = sanitizeThinkingText(fullThinkingContent || '')
+                              const prevThinking = sanitizeThinkingText(toText(msg.thinkingContent, ''))
+                              const thinkingGrew = nextThinking.length > prevThinking.length
+                              return Boolean(nextThinking) && (Boolean(msg.shouldAnimateThinking) || thinkingGrew)
+                            })(),
+                            isStreaming: true
+                          }
+                        : msg
+                    )
+                  }
+                : session
+            ))
+
+            return
+          }
+
+          if (message.type === 'thinking') {
+            if (!isThinkingEnabled) return
+            hasThinkingEventChunk = true
+            const thinkingChunk = typeof message.content === 'string' ? message.content : String(message.content)
+            fullThinkingContent = mergeThinkingContent(fullThinkingContent, thinkingChunk)
+
+            setSessions(prev => prev.map(session =>
+              session.id === currentSessionId
+                ? {
+                    ...session,
+                    messages: session.messages.map(msg =>
+                      msg.id === assistantMessage.id
+                        ? {
+                            ...msg,
+                            thinkingContent: fullThinkingContent || undefined,
+                            shouldAnimateThinking: true,
+                            isStreaming: true
+                          }
+                        : msg
+                    )
+                  }
+                : session
+            ))
+
+            return
+          }
+
+          // 完成消息：收尾（包含附件/会话ID等）
           if (message.type === 'complete') {
             // 更新会话ID
             if (message.conversationId) {
@@ -1747,12 +2312,33 @@ export default function EnhancedChatWithSidebar({
               console.log('[EnhancedChat] 更新会话ID:', conversationId)
             }
 
-            // 获取完整内容
-            const finalContent = typeof message.content === 'string' ? message.content : String(message.content)
-            console.log('[EnhancedChat] 完整响应内容长度:', finalContent.length)
+            // 获取完整内容并拆分 THINK
+            const finalRawContent = typeof message.content === 'string' ? message.content : String(message.content)
+            const stableFinalRawContent = isThinkingEnabled
+              ? (fullRawAnswerStream || finalRawContent)
+              : (fullAnswerContent || finalRawContent)
+            const extractedFinal = isThinkingEnabled
+              ? extractThinkingAndAnswer(stableFinalRawContent)
+              : { thinking: '', answer: stableFinalRawContent }
+            const hasCompleteThinkInFinal = hasCompleteThinkSegment(stableFinalRawContent)
+            if (
+              isThinkingEnabled &&
+              extractedFinal.thinking &&
+              !hasThinkingEventChunk &&
+              (hasCompleteThinkInFinal || !extractedFinal.answer)
+            ) {
+              fullThinkingContent = mergeThinkingContent(fullThinkingContent, extractedFinal.thinking)
+            }
+
+            const finalAnswerContent = extractedFinal.answer || (extractedFinal.thinking ? '' : stableFinalRawContent)
+            if (finalAnswerContent) {
+              fullAnswerContent = finalAnswerContent
+            }
+            fullContent = fullAnswerContent
+            console.log('[EnhancedChat] 完整响应内容长度:', finalRawContent.length)
 
             // 检测下载链接
-            const detectedAttachments = detectDownloadLinks(finalContent)
+            const detectedAttachments = detectDownloadLinks(fullAnswerContent)
             console.log('[EnhancedChat] 检测到的附件:', detectedAttachments)
 
             // 处理API返回的附件
@@ -1783,7 +2369,9 @@ export default function EnhancedChatWithSidebar({
                       msg.id === assistantMessage.id
                         ? {
                             ...msg,
-                            content: finalContent,
+                            content: fullAnswerContent,
+                            thinkingContent: fullThinkingContent || undefined,
+                            shouldAnimateThinking: Boolean(fullThinkingContent) && Boolean(msg.shouldAnimateThinking),
                             attachments: finalAttachments.length > 0 ? finalAttachments : undefined,
                             isStreaming: false
                           }
@@ -1794,6 +2382,24 @@ export default function EnhancedChatWithSidebar({
                   }
                 : session
             ))
+
+            // 兜底：避免 onAnimationDone 因会话切换/回调丢失导致回答永久被门控
+            if (isThinkingEnabled && fullThinkingContent && fullAnswerContent) {
+              const fallbackReleaseMs = Math.max(
+                1000,
+                Math.ceil(fullThinkingContent.length / Math.max(1, thinkSpeedTps) * 1000) + 600
+              )
+              window.setTimeout(() => {
+                setSessions(prev => prev.map(session => ({
+                  ...session,
+                  messages: session.messages.map(msg =>
+                    msg.id === assistantMessage.id
+                      ? { ...msg, shouldAnimateThinking: false }
+                      : msg
+                  )
+                })))
+              }, fallbackReleaseMs)
+            }
 
             // 更新全局状态
             setIsLoading(false)
@@ -1812,6 +2418,7 @@ export default function EnhancedChatWithSidebar({
                         ? {
                             ...msg,
                             content: errorContent,
+                            shouldAnimateThinking: false,
                             isStreaming: false,
                             hasError: true
                           }
@@ -1827,6 +2434,31 @@ export default function EnhancedChatWithSidebar({
         },
         (error: Error) => {
           console.error('Dify 客户端错误:', error)
+
+          // 用户手动停止：不当成“错误”，避免打断已生成内容
+          if (error.message.includes('用户停止') || error.message.includes('已停止')) {
+            setSessions(prev => prev.map(session =>
+              session.id === currentSessionId
+                ? {
+                    ...session,
+                    messages: session.messages.map(msg =>
+                      msg.id === assistantMessage.id
+                        ? {
+                            ...msg,
+                            content: (fullContent ? `${fullContent}\n\n` : '') + '⏹️ 请求已停止',
+                            shouldAnimateThinking: false,
+                            isStreaming: false
+                          }
+                        : msg
+                    )
+                  }
+                : session
+            ))
+
+            setIsStreaming(false)
+            setIsLoading(false)
+            return
+          }
 
           // 不要立即抛出错误，而是通过消息流处理
           let errorMessage = '处理过程中出现错误'
@@ -1857,6 +2489,7 @@ export default function EnhancedChatWithSidebar({
                       ? {
                           ...msg,
                           content: fullContent + (fullContent ? '\n\n' : '') + errorContent,
+                          shouldAnimateThinking: false,
                           isStreaming: false,
                           hasError: true
                         }
@@ -1903,6 +2536,7 @@ export default function EnhancedChatWithSidebar({
                     ? {
                         ...msg,
                         content: errorMessage,
+                        shouldAnimateThinking: false,
                         isStreaming: false,
                         hasError: true
                       }
@@ -1996,7 +2630,7 @@ export default function EnhancedChatWithSidebar({
           margin: 10px 0;
           line-height: 1.5;
           color: #000000 !important;
-          font-size: 13px !important;
+          font-size: 16px !important;
         }
 
         /* 用户消息样式 - 白色文字 */
@@ -2186,668 +2820,813 @@ export default function EnhancedChatWithSidebar({
         }
       `}</style>
 
-      <div className="h-full flex bg-gradient-to-br from-slate-900 via-blue-900 to-indigo-900">
-        {/* 侧边栏 */}
-        <div className={`${sidebarCollapsed ? 'w-16' : 'w-80'} transition-all duration-300 bg-slate-900/50 backdrop-blur-sm border-r border-blue-500/20 flex flex-col`}>
-        {/* 侧边栏头部 */}
-        <div className="p-4 border-b border-blue-500/20">
-          <div className="flex items-center justify-between">
+      <div className="h-full flex bg-white">
+        {/* 侧边栏 - DeepSeek风格 */}
+        <div className={`${sidebarCollapsed ? 'w-0 overflow-hidden' : 'w-72'} transition-all duration-300 bg-gray-50 border-r border-gray-200 flex flex-col`}>
+        {/* 侧边栏头部 - 无分隔线 */}
+        <div className="p-4">
+          <div className="flex items-center justify-between mb-4">
             <Button
               variant="ghost"
               size="sm"
               onClick={onBack}
-              className="text-blue-200 hover:text-white hover:bg-blue-500/10"
+              className="text-gray-600 hover:text-gray-900 hover:bg-gray-100"
             >
               <ArrowLeft className="w-4 h-4" />
-              {!sidebarCollapsed && <span className="ml-2">返回</span>}
+              <span className="ml-2">返回</span>
             </Button>
             <Button
               variant="ghost"
               size="sm"
               onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-              className="text-blue-200 hover:text-white hover:bg-blue-500/10"
+              className="text-gray-600 hover:text-gray-900 hover:bg-gray-100"
             >
               <MessageSquare className="w-4 h-4" />
             </Button>
           </div>
-          {!sidebarCollapsed && (
-            <div className="mt-4">
-              <Button
-                onClick={createNewSession}
-                className="w-full bg-blue-600 hover:bg-blue-700 text-white"
-              >
-                <Plus className="w-4 h-4 mr-2" />
-                新对话
-              </Button>
-            </div>
-          )}
+          <Button
+            onClick={createNewSession}
+            variant="outline"
+            className="w-full bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 rounded-xl py-5 shadow-sm"
+          >
+            <RotateCcw className="w-4 h-4 mr-2" />
+            开启新对话
+          </Button>
         </div>
 
-        {/* 会话列表 */}
-        {!sidebarCollapsed && (
-          <ScrollArea className="flex-1 p-2">
-            <div className="space-y-4">
-              {/* 当前会话 */}
-              <div>
-                <h3 className="text-xs font-medium text-blue-200/70 mb-2 px-2">当前会话</h3>
-                <div className="space-y-2">
-                  {sessions.filter(session => !session.isHistory).map((session) => (
-                    <div
-                      key={session.id}
-                      className={`p-3 rounded-lg cursor-pointer transition-colors ${
-                        session.id === currentSessionId
-                          ? 'bg-blue-600/20 border border-blue-500/30'
-                          : 'bg-slate-800/30 hover:bg-slate-700/30'
-                      }`}
-                      onClick={() => setCurrentSessionId(session.id)}
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 min-w-0">
-                          {editingSessionId === session.id ? (
-                            <div className="flex items-center space-x-2">
-                              <input
-                                type="text"
-                                value={editingTitle}
-                                onChange={(e) => setEditingTitle(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') saveRename()
-                                  if (e.key === 'Escape') cancelRename()
-                                }}
-                                className="flex-1 bg-slate-700 text-white text-sm px-2 py-1 rounded border border-blue-500/30 focus:outline-none focus:border-blue-400"
-                                autoFocus
-                              />
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={saveRename}
-                                className="text-green-400 hover:text-green-300 hover:bg-green-500/10 p-1"
-                              >
-                                <Check className="w-3 h-3" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={cancelRename}
-                                className="text-red-400 hover:text-red-300 hover:bg-red-500/10 p-1"
-                              >
-                                <X className="w-3 h-3" />
-                              </Button>
-                            </div>
-                          ) : (
-                            <>
-                              <h4 className="text-sm font-medium text-white truncate">
-                                {session.title}
-                              </h4>
-                              <p className="text-xs text-blue-200/70 mt-1">
-                                {session.messages.length} 条消息 • {new Date(session.lastUpdate).toLocaleDateString()}
-                              </p>
-                            </>
-                          )}
+        {/* 会话列表 - DeepSeek风格简洁设计 */}
+        <ScrollArea className="flex-1 px-3 py-2">
+            <div className="space-y-1">
+              {/* 当前会话 - 简洁列表 */}
+              {sessions.filter(session => !session.isHistory).map((session) => (
+                <div
+                  key={session.id}
+                  className={`group w-full px-3 py-2.5 rounded-lg cursor-pointer transition-all duration-200 ${
+                    session.id === currentSessionId
+                      ? 'bg-blue-50'
+                      : 'hover:bg-gray-100'
+                  }`}
+                  onClick={() => setCurrentSessionId(session.id)}
+                >
+                  <div className="relative flex items-center min-w-0 pr-14">
+                    <div className="flex-1 min-w-0">
+                      {editingSessionId === session.id ? (
+                        <div className="flex items-center space-x-2">
+                          <input
+                            type="text"
+                            value={editingTitle}
+                            onChange={(e) => setEditingTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') saveRename()
+                              if (e.key === 'Escape') cancelRename()
+                            }}
+                            className="flex-1 bg-white text-gray-900 text-sm px-2 py-1 rounded border border-gray-300 focus:outline-none focus:border-blue-400"
+                            autoFocus
+                          />
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={saveRename}
+                            className="text-green-600 hover:text-green-700 hover:bg-green-50 p-1"
+                          >
+                            <Check className="w-3 h-3" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={cancelRename}
+                            className="text-red-500 hover:text-red-600 hover:bg-red-50 p-1"
+                          >
+                            <X className="w-3 h-3" />
+                          </Button>
                         </div>
-                        {editingSessionId !== session.id && (
-                          <div className="flex items-center space-x-1 ml-2">
+                      ) : (
+                        <span className="text-sm text-gray-700 truncate block min-w-0">
+                          {session.title}
+                        </span>
+                      )}
+                    </div>
+                    {editingSessionId !== session.id && (
+                      <div className="absolute -right-2 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
                             <Button
                               variant="ghost"
                               size="sm"
+                              onClick={(e) => e.stopPropagation()}
+                              className="bg-transparent border-none shadow-none text-gray-400 hover:text-gray-600 hover:bg-transparent p-1"
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-36">
+                            <DropdownMenuItem
                               onClick={(e) => {
                                 e.stopPropagation()
                                 startRenaming(session.id, session.title)
                               }}
-                              className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 p-1"
                             >
-                              <Edit3 className="w-3 h-3" />
-                            </Button>
+                              重命名
+                            </DropdownMenuItem>
                             {sessions.filter(s => !s.isHistory).length > 1 && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
+                              <DropdownMenuItem
                                 onClick={(e) => {
                                   e.stopPropagation()
-                                  // deleteSession(session.id)
+                                  deleteSession(session.id)
                                 }}
-                                className="text-red-400 hover:text-red-300 hover:bg-red-500/10 p-1"
+                                className="text-red-600"
                               >
-                                <Trash2 className="w-3 h-3" />
-                              </Button>
+                                删除
+                              </DropdownMenuItem>
                             )}
-                          </div>
-                        )}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       </div>
-                    </div>
-                  ))}
+                    )}
+                  </div>
                 </div>
-              </div>
+              ))}
 
-              {/* 历史会话 */}
-              <div>
-                <div className="flex items-center justify-between px-2 mb-2">
-                  <h3 className="text-xs font-medium text-blue-200/70">历史会话</h3>
+              {/* 历史会话 - DeepSeek风格按日期分组 */}
+              {(() => {
+                // 合并已加载和未加载的历史会话
+                const allHistoryConversations = [
+                  ...sessions.filter(s => s.isHistory).map(s => ({
+                    id: s.difyConversationId || s.id,
+                    name: s.title,
+                    // 使用原始创建时间进行日期分组，避免加载后顺序混乱
+                    created_at: s.originalCreatedAt || String(s.lastUpdate.getTime()),
+                    inputs: {},
+                    isLoaded: true,
+                    session: s
+                  })),
+                  ...historyConversations
+                    .filter(hc => !sessions.some(s => s.difyConversationId === hc.id))
+                    .map(hc => ({ ...hc, isLoaded: false, session: null }))
+                ]
+
+                const grouped = groupConversationsByDate(allHistoryConversations as any)
+
+                return Object.entries(grouped).map(([dateGroup, convs]) => (
+                  <div key={dateGroup} className="mt-4">
+                    <h4 className="text-xs text-gray-400 px-3 mb-2">{dateGroup}</h4>
+                    <div className="space-y-1">
+                      {(convs as any[]).map((conv: any) => {
+                        const isLoaded = conv.isLoaded
+                        const session = conv.session as ChatSession | null
+                        const isSelected = session ? session.id === currentSessionId : false
+
+                        return (
+                          <div
+                            key={conv.id}
+                            className={`group w-full px-3 py-2.5 rounded-lg cursor-pointer transition-all duration-200 ${
+                              isSelected
+                                ? 'bg-blue-50'
+                                : 'hover:bg-gray-100'
+                            }`}
+                            onClick={() => {
+                              if (isLoaded && session) {
+                                setCurrentSessionId(session.id)
+                              } else {
+                                loadHistoryConversation(conv)
+                              }
+                            }}
+                          >
+                            <div className="relative flex items-center min-w-0 pr-14">
+                              <div className="flex-1 min-w-0">
+                                {/* 已加载的会话用 editingSessionId，未加载的用 renamingHistoryId */}
+                                {(isLoaded && session && editingSessionId === session.id) || (!isLoaded && renamingHistoryId === conv.id) ? (
+                                  <div className="flex items-center space-x-2">
+                                    <input
+                                      type="text"
+                                      value={isLoaded ? editingTitle : renamingHistoryTitle}
+                                      onChange={(e) => {
+                                        if (isLoaded) {
+                                          setEditingTitle(e.target.value)
+                                        } else {
+                                          setRenamingHistoryTitle(e.target.value)
+                                        }
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          if (isLoaded) {
+                                            saveRename()
+                                          } else {
+                                            // 保存未加载的历史会话重命名
+                                            if (renamingHistoryId && renamingHistoryTitle.trim()) {
+                                              renameHistoryConversation(renamingHistoryId, renamingHistoryTitle.trim())
+                                            }
+                                            setRenamingHistoryId(null)
+                                            setRenamingHistoryTitle('')
+                                          }
+                                        }
+                                        if (e.key === 'Escape') {
+                                          if (isLoaded) {
+                                            cancelRename()
+                                          } else {
+                                            setRenamingHistoryId(null)
+                                            setRenamingHistoryTitle('')
+                                          }
+                                        }
+                                      }}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="flex-1 bg-white text-gray-900 text-sm px-2 py-1 rounded border border-gray-300 focus:outline-none focus:border-blue-400"
+                                      autoFocus
+                                    />
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        if (isLoaded) {
+                                          saveRename()
+                                        } else {
+                                          if (renamingHistoryId && renamingHistoryTitle.trim()) {
+                                            renameHistoryConversation(renamingHistoryId, renamingHistoryTitle.trim())
+                                          }
+                                          setRenamingHistoryId(null)
+                                          setRenamingHistoryTitle('')
+                                        }
+                                      }}
+                                      className="text-green-600 hover:text-green-700 hover:bg-green-50 p-1"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        if (isLoaded) {
+                                          cancelRename()
+                                        } else {
+                                          setRenamingHistoryId(null)
+                                          setRenamingHistoryTitle('')
+                                        }
+                                      }}
+                                      className="text-red-500 hover:text-red-600 hover:bg-red-50 p-1"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <span className="text-sm text-gray-700 truncate block min-w-0">
+                                    {conv.name || '未命名对话'}
+                                  </span>
+                                )}
+                              </div>
+                              {/* 只有不在编辑状态时才显示下拉菜单 */}
+                              {!((isLoaded && session && editingSessionId === session.id) || (!isLoaded && renamingHistoryId === conv.id)) && (
+                              <div className="absolute -right-2 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="bg-transparent border-none shadow-none text-gray-400 hover:text-gray-600 hover:bg-transparent p-1"
+                                    >
+                                      <MoreHorizontal className="w-4 h-4" />
+                                    </Button>
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="end" side="bottom" sideOffset={8} className="w-36 z-50 bg-white shadow-lg border border-gray-200">
+                                    <DropdownMenuItem
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        if (isLoaded && session) {
+                                          startRenaming(session.id, session.title)
+                                        } else {
+                                          setRenamingHistoryId(conv.id)
+                                          setRenamingHistoryTitle(conv.name || '未命名对话')
+                                        }
+                                      }}
+                                    >
+                                      重命名
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        requestDeleteHistoryConversation(
+                                          isLoaded && session ? session.difyConversationId : conv.id,
+                                          conv.name
+                                        )
+                                      }}
+                                      className="text-red-600"
+                                    >
+                                      删除
+                                    </DropdownMenuItem>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                              </div>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))
+              })()}
+
+              {/* 错误提示 */}
+              {historyError && (
+                <div className="px-3 mt-2">
+                  <div className="text-xs text-red-600 bg-red-50 rounded p-2">
+                    {historyError}
+                  </div>
+                </div>
+              )}
+
+              {/* 加载更多按钮 */}
+              {hasMoreHistory && !isLoadingHistory && (
+                <div className="px-3 mt-3">
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => fetchHistoryConversations(true)}
-                    disabled={isLoadingHistory}
-                    className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 h-6 px-2"
+                    onClick={() => fetchHistoryConversations(false, true)}
+                    className="w-full text-gray-500 hover:text-gray-700 hover:bg-gray-100 text-xs"
                   >
-                    {isLoadingHistory ? (
-                      <div className="flex items-center space-x-1">
-                        <div className="animate-spin w-3 h-3 border border-blue-400 border-t-transparent rounded-full" />
-                        <span>加载中</span>
-                      </div>
-                    ) : '刷新'}
+                    加载更多历史
                   </Button>
                 </div>
+              )}
 
-                {/* 错误提示 */}
-                {historyError && (
-                  <div className="px-2 mb-2">
-                    <div className="text-xs text-red-400 bg-red-500/10 rounded p-2">
-                      {historyError}
-                    </div>
-                  </div>
-                )}
+              {isLoadingHistory && (
+                <div className="px-3 mt-2 flex items-center justify-center text-gray-400 text-xs">
+                  <div className="animate-spin w-3 h-3 border border-gray-400 border-t-transparent rounded-full mr-2" />
+                  加载中...
+                </div>
+              )}
+            </div>
+          </ScrollArea>
+      </div>
 
-                <div className="space-y-2">
-                  {/* 已加载的历史会话 */}
-                  {sessions.filter(session => session.isHistory).map((session) => (
-                    <div
-                      key={session.id}
-                      className={`p-3 rounded-lg cursor-pointer transition-colors ${
-                        session.id === currentSessionId
-                          ? 'bg-blue-600/20 border border-blue-500/30'
-                          : 'bg-slate-800/30 hover:bg-slate-700/30'
-                      }`}
-                      onClick={() => setCurrentSessionId(session.id)}
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 min-w-0">
-                          {editingSessionId === session.id ? (
-                            <div className="flex items-center space-x-2">
-                              <input
-                                type="text"
-                                value={editingTitle}
-                                onChange={(e) => setEditingTitle(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') saveRename()
-                                  if (e.key === 'Escape') cancelRename()
-                                }}
-                                className="flex-1 bg-slate-700 text-white text-sm px-2 py-1 rounded border border-blue-500/30 focus:outline-none focus:border-blue-400"
-                                autoFocus
-                              />
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={saveRename}
-                                className="text-green-400 hover:text-green-300 hover:bg-green-500/10 p-1"
-                              >
-                                <Check className="w-3 h-3" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={cancelRename}
-                                className="text-red-400 hover:text-red-300 hover:bg-red-500/10 p-1"
-                              >
-                                <X className="w-3 h-3" />
-                              </Button>
-                            </div>
+      {/* 主聊天区域 - DeepSeek风格纯白背景 */}
+      <div className="flex-1 flex flex-col bg-white relative">
+        {/* 侧边栏折叠时的展开按钮 */}
+        {sidebarCollapsed && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setSidebarCollapsed(false)}
+            className="absolute top-3 left-3 z-10 text-gray-600 hover:text-gray-900 hover:bg-gray-100"
+            title="展开历史对话"
+          >
+            <Menu className="w-5 h-5" />
+          </Button>
+        )}
+
+        {/* 顶部栏 - 仅在有消息时显示 */}
+        {currentSession?.messages && currentSession.messages.length > 0 &&
+         !(currentSession.messages.length === 1 && currentSession.messages[0].role === 'assistant') && (
+          <div className="px-6 py-3 border-b border-gray-100 bg-white">
+            <div className="flex items-center space-x-3 max-w-4xl mx-auto">
+              <Avatar className="w-8 h-8">
+                <AvatarImage src={actualAgentAvatar} />
+                <AvatarFallback className="bg-gradient-to-r from-blue-500 to-cyan-500 text-white text-sm font-medium">
+                  {String(safeAgentName || 'AI')[0] || 'A'}
+                </AvatarFallback>
+              </Avatar>
+              <span className="font-medium text-gray-800">{safeAgentName}</span>
+            </div>
+          </div>
+        )}
+
+        {/* 聊天内容区域 - 空状态居中/有消息正常显示 */}
+        {(!currentSession?.messages || currentSession.messages.length === 0 ||
+          (currentSession.messages.length === 1 && currentSession.messages[0].role === 'assistant')) ? (
+          // 空状态 - DeepSeek风格居中欢迎页
+          <div className="flex-1 flex flex-col items-center justify-center p-8">
+            <div className="max-w-3xl w-full text-center space-y-6">
+              {/* Agent头像 */}
+              <Avatar className="w-16 h-16 mx-auto shadow-lg">
+                <AvatarImage src={actualAgentAvatar} />
+                <AvatarFallback className="bg-gradient-to-r from-blue-500 to-cyan-500 text-white text-2xl font-semibold">
+                  {String(safeAgentName || 'AI')[0] || 'A'}
+                </AvatarFallback>
+              </Avatar>
+
+              {/* 欢迎语 - DeepSeek风格大标题 */}
+              <div className="space-y-3">
+                <h1 className="text-3xl font-medium text-gray-800">
+                  今天有什么可以帮到你?
+                </h1>
+              </div>
+
+              {/* 空状态下的输入框 - 居中卡片式设计 */}
+              <div className="mt-8 max-w-2xl mx-auto">
+                <div className="bg-gray-50 rounded-2xl p-4 border border-gray-200 shadow-sm">
+                  {/* 附件预览 */}
+                  {attachments.length > 0 && (
+                    <div className="mb-3 space-y-2">
+                      {attachments.map((attachment) => (
+                        <div key={attachment.id} className="flex items-center space-x-2 bg-white rounded-lg p-2 border border-gray-200">
+                          {attachment.type.startsWith('image/') ? (
+                            <Image size={16} className="text-blue-500" />
                           ) : (
-                            <>
-                              <h4 className="text-sm font-medium text-white truncate">
-                                {session.title}
-                              </h4>
-                              <p className="text-xs text-blue-200/70 mt-1">
-                                {session.messages.length} 条消息 • 历史 • {new Date(session.lastUpdate).toLocaleDateString()}
-                              </p>
-                            </>
+                            <FileText size={16} className="text-green-500" />
                           )}
-                        </div>
-                        {editingSessionId !== session.id && (
+                          <div className="flex-1 min-w-0">
+                            <div className="text-sm text-gray-900 truncate">{attachment.name}</div>
+                            <div className="text-xs text-gray-500">
+                              {(attachment.size / 1024).toFixed(1)}KB
+                            </div>
+                          </div>
                           <Button
                             variant="ghost"
                             size="sm"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              startRenaming(session.id, session.title)
-                            }}
-                            className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 ml-2 p-1"
+                            onClick={() => removeAttachment(attachment.id)}
+                            className="text-gray-400 hover:text-red-500 hover:bg-red-50 h-6 w-6 p-0"
                           >
-                            <Edit3 className="w-3 h-3" />
+                            <X size={12} />
                           </Button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* 未加载的历史会话 */}
-                  {historyConversations
-                    .filter(historyConv => !sessions.some(session => session.difyConversationId === historyConv.id))
-                    .map((historyConv) => (
-                    <div
-                      key={`history_${historyConv.id}`}
-                      className="p-3 rounded-lg transition-colors bg-slate-800/20 hover:bg-slate-700/30 border border-slate-600/30 group"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div
-                          className="flex-1 min-w-0 cursor-pointer"
-                          onClick={() => loadHistoryConversation(historyConv)}
-                        >
-                          {renamingHistoryId === historyConv.id ? (
-                            <div className="space-y-2" onClick={(e) => e.stopPropagation()}>
-                              <input
-                                type="text"
-                                value={renamingHistoryTitle}
-                                onChange={(e) => setRenamingHistoryTitle(e.target.value)}
-                                className="w-full px-2 py-1 text-sm bg-slate-700 text-white border border-slate-600 rounded focus:outline-none focus:border-blue-400"
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    renameHistoryConversation(historyConv.id, renamingHistoryTitle)
-                                    setRenamingHistoryId(null)
-                                  } else if (e.key === 'Escape') {
-                                    setRenamingHistoryId(null)
-                                  }
-                                }}
-                                autoFocus
-                              />
-                              <div className="flex space-x-1">
-                                <Button
-                                  size="sm"
-                                  onClick={() => {
-                                    renameHistoryConversation(historyConv.id, renamingHistoryTitle)
-                                    setRenamingHistoryId(null)
-                                  }}
-                                  className="h-6 px-2 text-xs bg-blue-600 hover:bg-blue-700"
-                                >
-                                  <Check className="w-3 h-3" />
-                                </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => setRenamingHistoryId(null)}
-                                  className="h-6 px-2 text-xs text-slate-400 hover:text-white"
-                                >
-                                  <X className="w-3 h-3" />
-                                </Button>
-                              </div>
-                            </div>
-                          ) : (
-                            <>
-                              <h4 className="text-sm font-medium text-slate-300 truncate">
-                                {historyConv.name || '未命名对话'}
-                              </h4>
-                              <p className="text-xs text-slate-400 mt-1">
-                                {(() => {
-                                  if (!historyConv.created_at) return '未知时间'
-
-                                  try {
-                                    // 尝试不同的时间戳格式
-                                    let timestamp = Number(historyConv.created_at)
-
-                                    // 如果是秒级时间戳，转换为毫秒
-                                    if (timestamp < 10000000000) {
-                                      timestamp = timestamp * 1000
-                                    }
-
-                                    const date = new Date(timestamp)
-
-                                    // 检查日期是否有效
-                                    if (isNaN(date.getTime()) || date.getFullYear() < 2020) {
-                                      return '未知时间'
-                                    }
-
-                                    return date.toLocaleDateString('zh-CN', {
-                                      year: 'numeric',
-                                      month: '2-digit',
-                                      day: '2-digit'
-                                    })
-                                  } catch (error) {
-                                    console.warn('时间解析失败:', historyConv.created_at, error)
-                                    return '未知时间'
-                                  }
-                                })()}
-                              </p>
-                            </>
-                          )}
                         </div>
-                        {renamingHistoryId !== historyConv.id && (
-                          <div className="flex space-x-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setRenamingHistoryId(historyConv.id)
-                                setRenamingHistoryTitle(historyConv.name || '未命名对话')
-                              }}
-                              className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 p-1"
-                            >
-                              <Edit3 className="w-3 h-3" />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                deleteHistoryConversation(historyConv.id)
-                              }}
-                              className="text-red-400 hover:text-red-300 hover:bg-red-500/10 p-1"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </Button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* 加载更多按钮 */}
-                  {hasMoreHistory && !isLoadingHistory && (
-                    <div className="p-2">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => fetchHistoryConversations(false, true)}
-                        className="w-full text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 border border-blue-500/20"
-                      >
-                        加载更多
-                      </Button>
+                      ))}
                     </div>
                   )}
+
+                  <div className="flex items-center space-x-3">
+                    {/* 文件上传按钮 */}
+                    <input
+                      type="file"
+                      id="file-upload-welcome"
+                      multiple
+                      accept="image/*,application/pdf,.doc,.docx,.txt,.csv,.xls,.xlsx,.ppt,.pptx,.xml,.epub,audio/*,video/*"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => document.getElementById('file-upload-welcome')?.click()}
+                      disabled={isUploading}
+                      className="text-gray-400 hover:text-gray-600 hover:bg-gray-200 h-9 w-9 p-0 rounded-full flex-shrink-0"
+                      title={isUploading ? "正在上传文件..." : "上传文件"}
+                    >
+                      {isUploading ? (
+                        <div className="animate-spin w-4 h-4 border-2 border-gray-400 border-t-transparent rounded-full" />
+                      ) : (
+                        <Paperclip size={18} />
+                      )}
+                    </Button>
+
+                    <div className="flex-1 relative">
+                      <Textarea
+                        ref={textareaRef}
+                        value={input}
+                        onChange={(e) => setInput(e.target.value)}
+                        placeholder={`给 ${safeAgentName} 发消息`}
+                        className="min-h-[44px] max-h-32 resize-none bg-transparent border-none text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-0 px-2 text-base leading-relaxed"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault()
+                            if (!isLoading && (input.trim() || attachments.length > 0)) {
+                              sendMessage()
+                            }
+                          }
+                        }}
+                      />
+                    </div>
+
+                    <Button
+                      onClick={sendMessage}
+                      disabled={isLoading || (!input.trim() && attachments.length === 0)}
+                      className="bg-blue-500 hover:bg-blue-600 text-white h-9 w-9 p-0 rounded-full disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0 shadow-sm"
+                    >
+                      {isLoading ? (
+                        <div className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
+                      ) : (
+                        <Send size={16} />
+                      )}
+                    </Button>
+                  </div>
                 </div>
               </div>
             </div>
-          </ScrollArea>
-        )}
-      </div>
-
-      {/* 主聊天区域 */}
-      <div className="flex-1 flex flex-col">
-        <div className="p-4 border-b border-blue-500/20 bg-slate-900/30 backdrop-blur-sm">
-          <div className="flex items-center space-x-4">
-            <Avatar className="w-12 h-12 ring-2 ring-blue-500/30">
-              <AvatarImage src={actualAgentAvatar} />
-              <AvatarFallback className="bg-gradient-to-r from-blue-500 to-cyan-500 text-white text-lg font-semibold">
-                {String(safeAgentName || 'AI')[0] || 'A'}
-              </AvatarFallback>
-            </Avatar>
-            <div>
-              <h3 className="font-semibold text-white">{safeAgentName}</h3>
-              <p className="text-sm text-blue-200/70">
-                {currentSession?.title || '新对话'}
-              </p>
-            </div>
           </div>
-        </div>
-
-        <ScrollArea className="flex-1 p-6">
-          <div className="space-y-6 w-full">
-            {currentSession?.messages.map((message) => {
-              const isUser = message.role === 'user'
-
-              return (
-                <div key={message.id} className={`flex w-full ${isUser ? 'justify-end pr-8' : 'justify-start pl-8'} mb-6`}>
-                  <div className={`flex ${isUser ? 'flex-row-reverse' : 'flex-row'} items-start space-x-4 ${isUser ? 'space-x-reverse' : ''} max-w-[75%]`}>
-                    <Avatar className="w-[50px] h-[50px] flex-shrink-0 mt-1">
-                      <AvatarImage src={isUser ? actualUserAvatar : actualAgentAvatar} />
-                      <AvatarFallback className={`text-white text-lg ${
-                        isUser
-                          ? 'bg-gradient-to-r from-green-500 to-emerald-500'
-                          : 'bg-gradient-to-r from-blue-500 to-cyan-500'
-                      }`}>
-                        {isUser ? (actualUserAvatar ? 'U' : '用') : (String(safeAgentName || 'AI')[0] || 'A')}
-                      </AvatarFallback>
-                    </Avatar>
-
-                    <div className="flex-1 min-w-0">
-                    <div className={`rounded-xl px-4 py-3 text-base leading-relaxed ${
-                      isUser
-                        ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-lg user-message'
-                        : 'bg-white/95 text-gray-800 border border-gray-200 shadow-sm'
-                    }`} style={{ wordBreak: 'break-word', overflowWrap: 'break-word' }}>
-                      {(() => {
-                        console.log('[Render] 渲染消息:', {
-                          messageId: message.id,
-                          isStreaming: message.isStreaming,
-                          content: message.content,
-                          contentType: typeof message.content,
-                          contentConstructor: message.content?.constructor?.name
-                        })
-
-                        // 阻塞模式：如果正在加载且是助手消息，显示加载指示器
-                        if (isLoading && !isUser && message.content === '') {
-                          return <TypingIndicator />
-                        } else {
-                          const safeContent = toText(message.content, '')
-                          console.log('[Render] 静态消息内容:', safeContent)
-
-                          // 检查是否是JSON格式的回复（只在静态消息中处理）
-                          const parsedResponse = parseJsonResponse(safeContent)
-                          if (parsedResponse.isJsonResponse) {
-                            return <JsonResponseRenderer content={safeContent} agentConfig={agentConfig} attachments={message.attachments} />
-                          } else {
-                            return <EnhancedMessageContent content={safeContent} agentConfig={agentConfig} attachments={message.attachments} />
-                          }
-                        }
-                      })()}
-
-                      {/* 附件已经在EnhancedMessageContent中处理，不需要重复渲染 */}
-
-                      {/* 下载链接检测和显示 */}
-                      {!isUser && !message.isStreaming && (() => {
-                        const fileLinks = extractFileLinks(message.content)
-                        return fileLinks.length > 0 && (
-                          <div className="mt-3 space-y-2">
-                            {fileLinks.map((fileLink) => (
-                              <FileCard
-                                key={fileLink.id}
-                                attachment={{
-                                  id: fileLink.id,
-                                  name: fileLink.name,
-                                  type: fileLink.type,
-                                  size: fileLink.size,
-                                  url: fileLink.downloadUrl,
-                                  source: 'agent' as const
-                                }}
-                              />
-                            ))}
-                          </div>
-                        )
-                      })()}
-
-                      {/* 错误重试 */}
-                      {message.hasError && (
-                        <div className="mt-2">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="text-red-600 border-red-300 hover:bg-red-50"
-                            onClick={() => {
-                              // 找到用户的原始消息并重新发送
-                              const userMessage = currentSession.messages.find(msg =>
-                                msg.timestamp < message.timestamp && msg.role === 'user'
-                              )
-                              if (userMessage) {
-                                // 重置错误消息状态
-                                setSessions(prev => prev.map(session =>
-                                  session.id === currentSessionId
-                                    ? {
-                                        ...session,
-                                        messages: session.messages.map(msg =>
-                                          msg.id === message.id
-                                            ? { ...msg, hasError: false, content: '正在重新处理...' }
-                                            : msg
-                                        )
-                                      }
-                                    : session
-                                ))
-                                // 重新发送消息 - 确保内容是字符串
-                                const messageContent = typeof userMessage.content === 'string'
-                                  ? userMessage.content
-                                  : String(userMessage.content || '')
-                                setInput(messageContent)
-                                setAttachments(userMessage.attachments || [])
-                                // 延迟一下让状态更新，然后发送
-                                setTimeout(() => sendMessage(), 100)
-                              }
-                            }}
-                            disabled={isLoading || isStreaming}
-                          >
-                            {isLoading || isStreaming ? '处理中...' : '重试发送'}
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 时间戳 */}
-                    <div className={`text-xs text-blue-200/50 mt-2 ${isUser ? 'text-right' : 'text-left'}`}>
-                      {message.timestamp && !isNaN(message.timestamp)
-                        ? new Date(message.timestamp).toLocaleTimeString('zh-CN', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            hour12: false
-                          })
-                        : '刚刚'
-                      }
-                    </div>
-                    </div>
-                  </div>
-                </div>
-              )
-            })}
-            <div ref={messagesEndRef} />
-          </div>
-        </ScrollArea>
-
-        <div className="p-4 border-t border-blue-500/20 bg-slate-900/30 backdrop-blur-sm">
-          {/* 附件预览 */}
-          {attachments.length > 0 && (
-            <div className="mb-4 space-y-2">
-              {attachments.map((attachment) => (
-                <div key={attachment.id} className="flex items-center space-x-2 bg-slate-800/50 rounded-lg p-2">
-                  {attachment.type.startsWith('image/') ? (
-                    <Image size={16} className="text-blue-400" />
-                  ) : (
-                    <FileText size={16} className="text-green-400" />
-                  )}
-                  <div className="flex-1 min-w-0">
-                    <div className="text-sm text-white truncate">{attachment.name}</div>
-                    <div className="text-xs text-blue-200/70">
-                      {(attachment.size / 1024).toFixed(1)}KB
-                      {attachment.uploadFileId ? (
-                        <span className="text-green-400 ml-2">✓ 已上传</span>
-                      ) : (
-                        <span className="text-yellow-400">⚠ 本地文件</span>
-                      )}
-                    </div>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => removeAttachment(attachment.id)}
-                    className="text-red-400 hover:text-red-300 hover:bg-red-500/10 h-6 w-6 p-0"
-                  >
-                    <X size={12} />
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="flex items-center space-x-2 bg-white/5 rounded-full p-2 border border-white/10">
-            {/* 文件上传按钮 */}
-            <input
-              type="file"
-              id="file-upload"
-              multiple
-              accept="image/*,application/pdf,.doc,.docx,.txt,.csv,.xls,.xlsx,.ppt,.pptx,.xml,.epub,audio/*,video/*"
-              onChange={handleFileUpload}
-              className="hidden"
-            />
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => document.getElementById('file-upload')?.click()}
-              disabled={isUploading}
-              className="text-blue-200 hover:text-white hover:bg-blue-500/10 h-8 w-8 p-0 rounded-full"
-              title={isUploading ? "正在上传文件..." : "上传文件"}
+        ) : (
+          // 有消息 - 正常聊天界面
+          <div className="relative flex-1 overflow-hidden">
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleScroll}
+              className="h-full overflow-y-auto p-6 bg-gray-50/50"
             >
-              {isUploading ? (
-                <div className="animate-spin w-4 h-4 border-2 border-blue-400 border-t-transparent rounded-full" />
-              ) : (
-                <Paperclip size={16} />
-              )}
-            </Button>
+              <div className="space-y-6 w-full max-w-4xl mx-auto">
+                {currentSession?.messages.map((message) => {
+                  const isUser = message.role === 'user'
 
-            <div className="flex-1 relative">
-              <Textarea
-                ref={textareaRef}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder={`向${safeAgentName}发送消息...`}
-                className="min-h-[36px] max-h-24 resize-none bg-transparent border-none text-white placeholder:text-blue-200/50 focus:outline-none focus:ring-0 px-2 text-base"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    if (!isLoading && (input.trim() || attachments.length > 0)) {
-                      sendMessage()
-                    }
-                  }
-                }}
-              />
+                  return (
+                    <div key={message.id} className={`flex w-full ${isUser ? 'justify-end' : 'justify-start'} mb-4`}>
+                      <div className={`flex ${isUser ? 'flex-row-reverse' : 'flex-row'} items-start gap-3 ${isUser ? 'max-w-[80%]' : 'w-full'}`}>
+                        <Avatar className="w-8 h-8 flex-shrink-0 mt-1">
+                          <AvatarImage src={isUser ? actualUserAvatar : actualAgentAvatar} />
+                          <AvatarFallback className={`text-white text-sm ${
+                            isUser
+                              ? 'bg-gradient-to-r from-blue-500 to-blue-600'
+                              : 'bg-gradient-to-r from-blue-500 to-cyan-500'
+                          }`}>
+                            {isUser ? '我' : (String(safeAgentName || 'AI')[0] || 'A')}
+                          </AvatarFallback>
+                        </Avatar>
+
+                        <div className="flex-1 min-w-0">
+                          <div className={`text-base leading-relaxed ${
+                            isUser
+                              ? 'rounded-2xl px-4 py-2 bg-gray-100 text-gray-800'
+                              : 'text-gray-800 py-1'
+                          }`} style={{ wordBreak: 'break-word', overflowWrap: 'break-word' }}>
+                            {(() => {
+                              const safeContent = toText(message.content, '')
+                              const thinkingContent = sanitizeThinkingText(toText(message.thinkingContent, ''))
+                              const hasThinking = Boolean(thinkingContent)
+                              const shouldHoldAnswerUntilThinkingDone = (
+                                !isUser &&
+                                isThinkingEnabled &&
+                                hasThinking &&
+                                Boolean(message.shouldAnimateThinking)
+                              )
+                              const waitingAfterThinking = (
+                                !isUser &&
+                                isThinkingEnabled &&
+                                hasThinking &&
+                                !Boolean(message.shouldAnimateThinking) &&
+                                Boolean(message.isStreaming) &&
+                                safeContent.trim() === ''
+                              )
+                              const loadingMessages = normalizeTypingMessages(agentConfig?.loadingMessages)
+                              const pendingAnswerText = loadingMessages[1] || loadingMessages[0] || '正在查询数据，请稍等...'
+
+                              // 没有回答内容且没有思考内容时，显示等待指示器
+                              if (isLoading && !isUser && safeContent.trim() === '' && !hasThinking) {
+                                return <TypingIndicator customMessages={agentConfig?.loadingMessages} />
+                              }
+
+                              const parsedResponse = safeContent ? parseJsonResponse(safeContent) : null
+
+                              return (
+                                <>
+                                  {!isUser && isThinkingEnabled && hasThinking && (
+                                    <ThinkingStreamPreview
+                                      content={thinkingContent}
+                                      tokensPerSecond={thinkSpeedTps}
+                                      animate={Boolean(message.shouldAnimateThinking)}
+                                      showPendingAnswer={waitingAfterThinking}
+                                      pendingAnswerText={pendingAnswerText}
+                                      onAnimationDone={() => {
+                                        setSessions(prev => prev.map(session => {
+                                          const hasTargetMessage = session.messages.some(msg => msg.id === message.id)
+                                          if (!hasTargetMessage) return session
+
+                                          return {
+                                            ...session,
+                                            messages: session.messages.map(msg =>
+                                              msg.id === message.id
+                                                ? { ...msg, shouldAnimateThinking: false }
+                                                : msg
+                                            )
+                                          }
+                                        }))
+                                      }}
+                                    />
+                                  )}
+
+                                  {safeContent && !shouldHoldAnswerUntilThinkingDone ? (
+                                    parsedResponse?.isJsonResponse
+                                      ? <JsonResponseRenderer content={safeContent} agentConfig={agentConfig} attachments={message.attachments} />
+                                      : <EnhancedMessageContent content={safeContent} agentConfig={agentConfig} attachments={message.attachments} />
+                                  ) : null}
+                                </>
+                              )
+                          })()}
+
+                          {/* 下载链接检测和显示 */}
+                          {!isUser && !message.isStreaming && !Boolean(message.shouldAnimateThinking) && (() => {
+                            const fileLinks = extractFileLinks(message.content)
+                            return fileLinks.length > 0 && (
+                              <div className="mt-3 space-y-2">
+                                {fileLinks.map((fileLink) => (
+                                  <FileCard
+                                    key={fileLink.id}
+                                    attachment={{
+                                      id: fileLink.id,
+                                      name: fileLink.name,
+                                      type: fileLink.type,
+                                      size: fileLink.size,
+                                      url: fileLink.downloadUrl,
+                                      source: 'agent' as const
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                            )
+                          })()}
+
+                          {/* 错误重试 */}
+                          {message.hasError && (
+                            <div className="mt-2">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="text-red-600 border-red-300 hover:bg-red-50"
+                                onClick={() => {
+                                  const userMessage = currentSession.messages.find(msg =>
+                                    msg.timestamp < message.timestamp && msg.role === 'user'
+                                  )
+                                  if (userMessage) {
+                                    setSessions(prev => prev.map(session =>
+                                      session.id === currentSessionId
+                                        ? {
+                                            ...session,
+                                            messages: session.messages.map(msg =>
+                                              msg.id === message.id
+                                                ? { ...msg, hasError: false, content: '正在重新处理...' }
+                                                : msg
+                                            )
+                                          }
+                                        : session
+                                    ))
+                                    const messageContent = typeof userMessage.content === 'string'
+                                      ? userMessage.content
+                                      : String(userMessage.content || '')
+                                    setInput(messageContent)
+                                    setAttachments(userMessage.attachments || [])
+                                    setTimeout(() => sendMessage(), 100)
+                                  }
+                                }}
+                                disabled={isLoading || isStreaming}
+                              >
+                                {isLoading || isStreaming ? '处理中...' : '重试发送'}
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 时间戳 */}
+                        <div className={`text-xs text-gray-400 mt-1 ${isUser ? 'text-right' : 'text-left'}`}>
+                          {message.timestamp && !isNaN(message.timestamp)
+                            ? new Date(message.timestamp).toLocaleTimeString('zh-CN', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                hour12: false
+                              })
+                            : '刚刚'
+                          }
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+              <div ref={messagesEndRef} />
             </div>
+          </div>
 
-            {isLoading ? (
+          {/* 回到底部按钮 */}
+          {showScrollToBottom && (
+            <Button
+              onClick={forceScrollToBottom}
+              className="absolute bottom-4 right-4 rounded-full w-10 h-10 p-0 bg-white shadow-lg border border-gray-200 hover:bg-gray-50 z-10"
+              variant="ghost"
+            >
+              <ArrowDown className="w-5 h-5 text-gray-600" />
+            </Button>
+          )}
+        </div>
+        )}
+
+        {/* 输入框区域 - 只在有消息时显示（空状态时输入框在欢迎页中间） */}
+        {currentSession?.messages && currentSession.messages.length > 0 &&
+         !(currentSession.messages.length === 1 && currentSession.messages[0].role === 'assistant') && (
+        <div className="p-4 bg-white">
+          <div className="max-w-4xl mx-auto">
+            {/* 附件预览 */}
+            {attachments.length > 0 && (
+              <div className="mb-3 space-y-2">
+                {attachments.map((attachment) => (
+                  <div key={attachment.id} className="flex items-center space-x-2 bg-white rounded-lg p-2 border border-gray-200">
+                    {attachment.type.startsWith('image/') ? (
+                      <Image size={16} className="text-blue-500" />
+                    ) : (
+                      <FileText size={16} className="text-green-500" />
+                    )}
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm text-gray-900 truncate">{attachment.name}</div>
+                      <div className="text-xs text-gray-500">
+                        {(attachment.size / 1024).toFixed(1)}KB
+                      </div>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => removeAttachment(attachment.id)}
+                      className="text-gray-400 hover:text-red-500 hover:bg-red-50 h-6 w-6 p-0"
+                    >
+                      <X size={12} />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center space-x-3 bg-gray-50 rounded-2xl p-3 border border-gray-200 shadow-sm">
+              {/* 文件上传按钮 */}
+              <input
+                type="file"
+                id="file-upload"
+                multiple
+                accept="image/*,application/pdf,.doc,.docx,.txt,.csv,.xls,.xlsx,.ppt,.pptx,.xml,.epub,audio/*,video/*"
+                onChange={handleFileUpload}
+                className="hidden"
+              />
               <Button
-                onClick={() => {
-                  console.log('[EnhancedChat] 用户手动停止请求')
-
-                  // 停止当前请求
-                  if (difyClientRef.current) {
-                    difyClientRef.current.stopCurrentRequest()
-                  }
-
-                  // 更新当前消息的状态
-                  setSessions(prev => prev.map(session =>
-                    session.id === currentSessionId
-                      ? {
-                          ...session,
-                          messages: session.messages.map(msg =>
-                            msg.content === '' && msg.role === 'assistant'
-                              ? {
-                                  ...msg,
-                                  content: '⏹️ 请求已停止',
-                                  isStreaming: false
-                                }
-                              : msg
-                          )
-                        }
-                      : session
-                  ))
-
-                  setIsLoading(false)
-                  setIsStreaming(false)
-                  setRequestStartTime(null)
-                }}
-                className="bg-red-600 hover:bg-red-700 text-white h-8 w-8 p-0 rounded-full"
-                title="停止生成"
+                variant="ghost"
+                size="sm"
+                onClick={() => document.getElementById('file-upload')?.click()}
+                disabled={isUploading}
+                className="text-gray-400 hover:text-gray-600 hover:bg-gray-200 h-9 w-9 p-0 rounded-full flex-shrink-0"
+                title={isUploading ? "正在上传文件..." : "上传文件"}
               >
-                <StopCircle size={16} />
-              </Button>
-            ) : (
-              <Button
-                onClick={sendMessage}
-                disabled={isLoading || (!input.trim() && attachments.length === 0)}
-                className="bg-blue-600 hover:bg-blue-700 text-white h-8 w-8 p-0 rounded-full disabled:opacity-50"
-              >
-                {isLoading ? (
-                  <div className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
+                {isUploading ? (
+                  <div className="animate-spin w-4 h-4 border-2 border-gray-400 border-t-transparent rounded-full" />
                 ) : (
-                  <Send size={16} />
+                  <Paperclip size={18} />
                 )}
               </Button>
-            )}
+
+              <div className="flex-1 relative">
+                <Textarea
+                  ref={textareaRef}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder={`给 ${safeAgentName} 发消息`}
+                  className="min-h-[44px] max-h-32 resize-none bg-transparent border-none text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-0 px-2 text-base leading-relaxed"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      if (!isLoading && (input.trim() || attachments.length > 0)) {
+                        sendMessage()
+                      }
+                    }
+                  }}
+                />
+              </div>
+
+              {isLoading ? (
+                <Button
+                  onClick={() => {
+                    console.log('[EnhancedChat] 用户手动停止请求')
+
+                    // 停止当前请求
+                    if (difyClientRef.current) {
+                      difyClientRef.current.stopCurrentRequest()
+                    }
+
+                     // 更新当前消息的状态
+                     setSessions(prev => prev.map(session =>
+                       session.id === currentSessionId
+                         ? {
+                             ...session,
+                             messages: session.messages.map(msg =>
+                               msg.role === 'assistant' && msg.isStreaming
+                                 ? {
+                                     ...msg,
+                                     content: (toText(msg.content, '') ? `${toText(msg.content, '')}\n\n` : '') + '⏹️ 请求已停止',
+                                     shouldAnimateThinking: false,
+                                     isStreaming: false
+                                   }
+                                 : msg
+                             )
+                           }
+                         : session
+                    ))
+
+                    setIsLoading(false)
+                    setIsStreaming(false)
+                    setRequestStartTime(null)
+                  }}
+                  className="bg-red-500 hover:bg-red-600 text-white h-9 w-9 p-0 rounded-full flex-shrink-0 shadow-sm"
+                  title="停止生成"
+                >
+                  <StopCircle size={16} />
+                </Button>
+              ) : (
+                <Button
+                  onClick={sendMessage}
+                  disabled={isLoading || (!input.trim() && attachments.length === 0)}
+                  className="bg-blue-500 hover:bg-blue-600 text-white h-9 w-9 p-0 rounded-full disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0 shadow-sm"
+                >
+                  {isLoading ? (
+                    <div className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
+                  ) : (
+                    <Send size={16} />
+                  )}
+                </Button>
+              )}
+            </div>
           </div>
         </div>
+        )}
       </div>
     </div>
     </>

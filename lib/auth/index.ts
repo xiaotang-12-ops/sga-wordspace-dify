@@ -4,7 +4,6 @@ export * from './simple-auth'
 
 // 导出常用的认证函数
 import { SimpleAuth } from './simple-auth'
-import { SessionManager } from './session-manager'
 
 // 获取用户信息的便捷函数
 export async function getUserInfo() {

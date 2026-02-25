@@ -65,6 +65,21 @@ const platformConfigSchemas = {
   }),
 }
 
+const loadingMessagesSchema = z.array(
+  z.string()
+    .trim()
+    .min(1, "等待提示文案不能为空")
+    .max(60, "等待提示文案不能超过60个字符")
+).max(12, "等待提示文案最多12条")
+  .optional()
+  .transform((messages) => {
+    if (!messages) return undefined
+    return Array.from(new Set(messages.map(item => item.trim()).filter(Boolean)))
+  })
+
+const THINK_SPEED_MIN = 1
+const THINK_SPEED_MAX = 100
+
 // 更新Agent的验证模式
 const updateAgentSchema = z.object({
   departmentId: z.string().min(1, "部门ID不能为空").optional(),
@@ -76,6 +91,9 @@ const updateAgentSchema = z.object({
   photoUrl: z.string().optional(),
   platform: z.nativeEnum(AgentPlatform).optional(),
   platformConfig: z.any().optional(),
+  loadingMessages: loadingMessagesSchema,
+  enableThinking: z.boolean().optional(),
+  thinkTokensPerSecond: z.number().int().min(THINK_SPEED_MIN, `思考速度不能小于${THINK_SPEED_MIN}`).max(THINK_SPEED_MAX, `思考速度不能大于${THINK_SPEED_MAX}`).optional(),
   sortOrder: z.number().int().min(0).optional(),
   // 新增连接状态字段
   isOnline: z.boolean().optional(),

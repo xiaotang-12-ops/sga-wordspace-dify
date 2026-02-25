@@ -27,10 +27,11 @@ class DifyTester implements PlatformTester {
   async test(config: any): Promise<{ success: boolean; message: string; details?: any }> {
     try {
       const { baseUrl, apiKey, timeout = 30000 } = config
-      
+      const startedAt = Date.now()
+       
       // 构建测试URL
       const testUrl = `${baseUrl.replace(/\/$/, '')}/chat-messages`
-      
+       
       const response = await fetch(testUrl, {
         method: 'POST',
         headers: {
@@ -40,29 +41,114 @@ class DifyTester implements PlatformTester {
         body: JSON.stringify({
           inputs: {},
           query: "Hello, this is a connection test.",
-          response_mode: "blocking",
+          response_mode: "streaming",
           user: "test-user"
         }),
         signal: AbortSignal.timeout(timeout)
       })
 
-      if (response.ok) {
-        const data = await response.json()
-        return {
-          success: true,
-          message: 'Dify连接测试成功',
-          details: {
-            status: response.status,
-            responseTime: Date.now(),
-            hasAnswer: !!data.answer
-          }
-        }
-      } else {
+      if (!response.ok) {
         const errorText = await response.text()
         return {
           success: false,
           message: `Dify连接失败: ${response.status} ${response.statusText}`,
           details: { status: response.status, error: errorText }
+        }
+      }
+
+      // 必须“可聊天”才算测试成功：读取一段SSE，确认不是 error 事件
+      const reader = response.body?.getReader()
+      if (!reader) {
+        return {
+          success: false,
+          message: 'Dify连接失败: 无法读取响应流',
+          details: { status: response.status }
+        }
+      }
+
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let previewAnswer = ''
+      let conversationId: string | undefined
+      let messageId: string | undefined
+      let shouldStop = false
+
+      try {
+        while (!shouldStop) {
+          const { done, value } = await reader.read()
+          if (done) break
+
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() || ''
+
+          for (const line of lines) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('data: ')) continue
+
+            const dataStr = trimmed.slice(6).trim()
+            if (!dataStr || dataStr === '[DONE]') continue
+
+            let data: any
+            try {
+              data = JSON.parse(dataStr)
+            } catch {
+              continue
+            }
+
+            if (data?.event === 'error') {
+              return {
+                success: false,
+                message: `Dify连接失败: ${data?.message || 'invalid_param'}`,
+                details: { status: response.status, error: data }
+              }
+            }
+
+            if (data?.event === 'message' || data?.event === 'agent_message') {
+              if (typeof data?.answer === 'string' && data.answer) {
+                previewAnswer += data.answer
+                // 只取一小段作为“可聊天”证明，避免读完整条回复
+                if (previewAnswer.length >= 10) {
+                  shouldStop = true
+                  break
+                }
+              }
+            }
+
+            if (data?.event === 'message_end' || data?.event === 'agent_message_end') {
+              conversationId = data?.conversation_id || conversationId
+              messageId = data?.message_id || messageId
+              shouldStop = true
+              break
+            }
+          }
+        }
+      } finally {
+        try {
+          await reader.cancel()
+        } catch {
+          // ignore
+        }
+      }
+
+      const tookMs = Date.now() - startedAt
+      if (!previewAnswer && !conversationId && !messageId) {
+        return {
+          success: false,
+          message: 'Dify连接失败: 未收到有效的流式响应（请检查应用类型/输入参数）',
+          details: { status: response.status, tookMs }
+        }
+      }
+
+      return {
+        success: true,
+        message: 'Dify连接测试成功（可正常聊天/流式输出）',
+        details: {
+          status: response.status,
+          tookMs,
+          conversationId,
+          messageId,
+          preview: previewAnswer ? previewAnswer.slice(0, 50) : undefined
         }
       }
     } catch (error) {

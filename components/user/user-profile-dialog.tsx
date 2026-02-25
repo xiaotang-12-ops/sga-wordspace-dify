@@ -63,6 +63,7 @@ export default function UserProfileDialog({ open, onOpenChange }: UserProfileDia
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
+  const [isUploadingAvatar, setIsUploadingAvatar] = useState(false)
   const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null)
   const [showCurrentPassword, setShowCurrentPassword] = useState(false)
   const [showNewPassword, setShowNewPassword] = useState(false)
@@ -113,6 +114,54 @@ export default function UserProfileDialog({ open, onOpenChange }: UserProfileDia
       setMessage({ type: 'error', text: '获取用户信息失败' })
     } finally {
       setIsLoading(false)
+    }
+  }
+
+  // 上传头像
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+
+    // 验证文件类型
+    if (!file.type.startsWith('image/')) {
+      setMessage({ type: 'error', text: '只能上传图片文件' })
+      return
+    }
+
+    // 验证文件大小 (5MB)
+    if (file.size > 5 * 1024 * 1024) {
+      setMessage({ type: 'error', text: '图片大小不能超过5MB' })
+      return
+    }
+
+    try {
+      setIsUploadingAvatar(true)
+      const formDataUpload = new FormData()
+      formDataUpload.append('file', file)
+
+      const response = await fetch('/api/upload/image', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('auth-token')}`,
+        },
+        body: formDataUpload,
+      })
+
+      if (response.ok) {
+        const data = await response.json()
+        setFormData(prev => ({ ...prev, avatarUrl: data.url }))
+        setMessage({ type: 'success', text: '头像上传成功' })
+      } else {
+        const errorData = await response.json()
+        setMessage({ type: 'error', text: errorData.error?.message || '头像上传失败' })
+      }
+    } catch (error) {
+      console.error('头像上传失败:', error)
+      setMessage({ type: 'error', text: '头像上传失败' })
+    } finally {
+      setIsUploadingAvatar(false)
+      // 清空input，允许重新选择相同文件
+      e.target.value = ''
     }
   }
 
@@ -243,15 +292,29 @@ export default function UserProfileDialog({ open, onOpenChange }: UserProfileDia
                       {formData.chineseName ? formData.chineseName[0] : <User className="w-8 h-8" />}
                     </AvatarFallback>
                   </Avatar>
+                  {/* 隐藏的文件输入 */}
+                  <input
+                    type="file"
+                    id="avatar-upload"
+                    accept="image/*"
+                    onChange={handleAvatarUpload}
+                    className="hidden"
+                  />
                   <Button
                     size="sm"
                     variant="outline"
                     className="absolute -bottom-2 -right-2 w-8 h-8 rounded-full p-0 bg-[#2d2d2d] border-[#3c4043] hover:bg-[#3c4043]"
+                    onClick={() => document.getElementById('avatar-upload')?.click()}
+                    disabled={isUploadingAvatar}
                   >
-                    <Camera className="w-4 h-4" />
+                    {isUploadingAvatar ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Camera className="w-4 h-4" />
+                    )}
                   </Button>
                 </div>
-                
+
                 <div className="text-center">
                   <h3 className="text-lg font-semibold">{userProfile.chineseName}</h3>
                   <p className="text-gray-400">@{userProfile.username}</p>

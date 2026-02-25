@@ -97,6 +97,72 @@ interface UserFormData {
   avatarUrl: string
 }
 
+type ApiErrorResponse = {
+  error?: {
+    code?: string
+    message?: string
+    details?: Record<string, string[]>
+  }
+}
+
+type UserUpdatePayload = {
+  username: string
+  userId: string
+  phone: string
+  chineseName: string
+  role: "ADMIN" | "USER"
+  password?: string
+  englishName?: string | null
+  email?: string | null
+  departmentId?: string | null
+  position?: string | null
+  avatarUrl?: string | null
+}
+
+const userFormFieldLabels: Record<string, string> = {
+  username: "用户名",
+  userId: "用户ID",
+  phone: "电话号码",
+  chineseName: "中文姓名",
+  englishName: "英文姓名",
+  email: "邮箱",
+  departmentId: "部门",
+  position: "职位",
+  role: "角色",
+  password: "密码",
+  avatarUrl: "头像",
+}
+
+function formatApiValidationDetails(details: unknown): string[] {
+  if (!details || typeof details !== "object") return []
+
+  const record = details as Record<string, unknown>
+  const lines: string[] = []
+
+  for (const [field, messages] of Object.entries(record)) {
+    if (!Array.isArray(messages) || messages.length === 0) continue
+
+    const label = userFormFieldLabels[field] ?? field
+    for (const message of messages) {
+      if (typeof message === "string" && message.trim()) {
+        lines.push(`${label}：${message}`)
+      }
+    }
+  }
+
+  return lines
+}
+
+function buildApiErrorMessage(errorData: unknown, fallback: string): string {
+  if (!errorData || typeof errorData !== "object") return fallback
+
+  const data = errorData as ApiErrorResponse
+  const message = data.error?.message || fallback
+  const details = formatApiValidationDetails(data.error?.details)
+
+  return details.length ? `${message}\n${details.join("\n")}` : message
+}
+
 export default function UsersPage() {
   // 状态管理
   const [users, setUsers] = useState<UserData[]>([])
@@ -352,6 +418,18 @@ export default function UsersPage() {
       return
     }
 
+    if (formData.password.trim().length < 6) {
+      setMessage({ type: "error", text: "密码至少6位" })
+      setTimeout(() => setMessage(null), 3000)
+      return
+    }
+
+    if (formData.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email.trim())) {
+      setMessage({ type: "error", text: "邮箱格式不正确" })
+      setTimeout(() => setMessage(null), 3000)
+      return
+    }
+
     setIsSaving(true)
     setMessage(null)
 
@@ -405,9 +483,9 @@ export default function UsersPage() {
         setMessage({ type: 'success', text: '用户创建成功' })
         setTimeout(() => setMessage(null), 3000)
       } else {
-        const errorData = await response.json()
+        const errorData = await response.json().catch(() => ({}))
         console.error('❌ 创建失败:', errorData)
-        throw new Error(errorData.error?.message || '创建用户失败')
+        throw new Error(buildApiErrorMessage(errorData, "创建用户失败"))
       }
     } catch (error) {
       console.error('创建用户失败:', error)
@@ -451,7 +529,19 @@ export default function UsersPage() {
     setMessage(null)
 
     try {
-      const updateData = { ...formData }
+      const updateData: UserUpdatePayload = {
+        username: formData.username.trim(),
+        userId: formData.userId.trim(),
+        phone: formData.phone.trim(),
+        chineseName: formData.chineseName.trim(),
+        englishName: formData.englishName.trim() || null,
+        email: formData.email.trim() || null,
+        departmentId: formData.departmentId || null,
+        position: formData.position.trim() || null,
+        role: formData.role,
+        avatarUrl: formData.avatarUrl.trim() || null,
+        password: formData.password.trim() || undefined,
+      }
       // 如果密码为空，则不更新密码
       if (!updateData.password) {
         delete updateData.password
@@ -488,8 +578,8 @@ export default function UsersPage() {
         setMessage({ type: 'success', text: '用户更新成功' })
         setTimeout(() => setMessage(null), 3000)
       } else {
-        const error = await response.json()
-        throw new Error((error.error && error.error.message) || '更新失败')
+        const errorData = await response.json().catch(() => ({}))
+        throw new Error(buildApiErrorMessage(errorData, "更新失败"))
       }
     } catch (error) {
       console.error('更新用户失败:', error)
@@ -586,7 +676,7 @@ export default function UsersPage() {
             message.type === 'success'
               ? 'border-green-500/30 bg-green-500/10 text-green-300'
               : 'border-red-500/30 bg-red-500/10 text-red-300'
-          }`}>
+          } whitespace-pre-line`}>
             {message.text}
           </div>
         )}

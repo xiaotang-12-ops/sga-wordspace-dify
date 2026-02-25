@@ -8,7 +8,6 @@ import { Textarea } from "@/components/ui/textarea"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
-import { ConnectionTest } from "@/components/ui/connection-test"
 import { SuperSimpleUpload } from "@/components/ui/super-simple-upload"
 import {
   Tooltip,
@@ -85,6 +84,9 @@ interface Agent {
   photoUrl?: string
   platform: AgentPlatform
   platformConfig: any
+  loadingMessages?: string[]
+  enableThinking?: boolean
+  thinkTokensPerSecond?: number
   isOnline: boolean
   connectionTestedAt?: string
   lastError?: string
@@ -118,6 +120,9 @@ interface AgentFormData {
   photoUrl: string
   platform: AgentPlatform
   platformConfig: any
+  loadingMessagesText: string
+  enableThinking: boolean
+  thinkTokensPerSecond: number
   sortOrder: number
 }
 
@@ -139,6 +144,51 @@ const defaultPlatformConfigs = {
   OPENAI: { apiKey: '', model: 'gpt-3.5-turbo', baseUrl: 'https://api.openai.com/v1' },
   CLAUDE: { apiKey: '', model: 'claude-3-sonnet-20240229' },
   CUSTOM: { baseUrl: 'https://your-api.com/v1', apiKey: '', headers: {} },
+}
+
+const MAX_LOADING_MESSAGES = 12
+const THINK_SPEED_MIN = 1
+const THINK_SPEED_MAX = 100
+const DEFAULT_THINK_SPEED = 10
+const DEFAULT_LOADING_MESSAGES = [
+  "正在思考中...",
+  "正在查询资料，请稍等...",
+  "正在整理答案...",
+]
+
+const normalizeLoadingMessages = (rawValue: unknown): string[] => {
+  if (!rawValue) return []
+
+  if (Array.isArray(rawValue)) {
+    return Array.from(new Set(
+      rawValue
+        .map(item => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean)
+    )).slice(0, MAX_LOADING_MESSAGES)
+  }
+
+  if (typeof rawValue === 'string') {
+    return Array.from(new Set(
+      rawValue
+        .split(/\r?\n/)
+        .map(item => item.trim())
+        .filter(Boolean)
+    )).slice(0, MAX_LOADING_MESSAGES)
+  }
+
+  return []
+}
+
+const toLoadingMessagesText = (rawValue: unknown): string => {
+  const normalized = normalizeLoadingMessages(rawValue)
+  return (normalized.length > 0 ? normalized : DEFAULT_LOADING_MESSAGES).join("\n")
+}
+
+const normalizeThinkSpeed = (rawValue: unknown): number => {
+  const parsed = Number(rawValue)
+  if (!Number.isFinite(parsed)) return DEFAULT_THINK_SPEED
+  const rounded = Math.round(parsed)
+  return Math.min(THINK_SPEED_MAX, Math.max(THINK_SPEED_MIN, rounded))
 }
 
 // 图标映射函数
@@ -198,6 +248,12 @@ export default function AgentsPage() {
   const [isDeleting, setIsDeleting] = useState<string | null>(null)
   const [isTesting, setIsTesting] = useState<string | null>(null)
   const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null)
+  const [isConnectionTesting, setIsConnectionTesting] = useState(false)
+  const [connectionTestResult, setConnectionTestResult] = useState<{ success: boolean, message: string, tested: boolean }>({
+    success: false,
+    message: '',
+    tested: false
+  })
   
   // 筛选状态
   const [filterDepartment, setFilterDepartment] = useState<string>('all')
@@ -219,15 +275,11 @@ export default function AgentsPage() {
     photoUrl: "",
     platform: "DIFY",
     platformConfig: defaultPlatformConfigs.DIFY,
+    loadingMessagesText: DEFAULT_LOADING_MESSAGES.join("\n"),
+    enableThinking: false,
+    thinkTokensPerSecond: DEFAULT_THINK_SPEED,
     sortOrder: 0
   })
-
-  // 连接测试状态
-  const [connectionTestResult, setConnectionTestResult] = useState<{
-    success: boolean
-    message: string
-    tested: boolean
-  }>({ success: false, message: '', tested: false })
 
   // 获取部门列表
   const fetchDepartments = async () => {
@@ -265,7 +317,13 @@ export default function AgentsPage() {
       const response = await fetch(`/api/admin/agents${queryString}`)
       if (response.ok) {
         const data = await response.json()
-        setAgents(data.data)
+        const normalizedAgents = (data.data || []).map((agent: Agent) => ({
+          ...agent,
+          loadingMessages: normalizeLoadingMessages(agent.loadingMessages),
+          enableThinking: Boolean(agent.enableThinking),
+          thinkTokensPerSecond: normalizeThinkSpeed(agent.thinkTokensPerSecond),
+        }))
+        setAgents(normalizedAgents)
         setStats(data.stats)
       } else {
         setMessage({ type: 'error', text: '获取Agent列表失败' })
@@ -298,6 +356,9 @@ export default function AgentsPage() {
       photoUrl: "",
       platform: "DIFY",
       platformConfig: defaultPlatformConfigs.DIFY,
+      loadingMessagesText: DEFAULT_LOADING_MESSAGES.join("\n"),
+      enableThinking: false,
+      thinkTokensPerSecond: DEFAULT_THINK_SPEED,
       sortOrder: agents.length + 1
     })
     setConnectionTestResult({ success: false, message: '', tested: false })
@@ -322,9 +383,11 @@ export default function AgentsPage() {
       photoUrl: agent.photoUrl || "",
       platform: agent.platform,
       platformConfig: agent.platformConfig || defaultPlatformConfigs[agent.platform],
+      loadingMessagesText: toLoadingMessagesText(agent.loadingMessages),
+      enableThinking: Boolean(agent.enableThinking),
+      thinkTokensPerSecond: normalizeThinkSpeed(agent.thinkTokensPerSecond),
       sortOrder: agent.sortOrder
     })
-    // 重置连接测试状态
     setConnectionTestResult({ success: false, message: '', tested: false })
     setIsEditDialogOpen(true)
   }
@@ -336,14 +399,40 @@ export default function AgentsPage() {
       platform,
       platformConfig: defaultPlatformConfigs[platform]
     }))
-    // 重置连接测试状态
     setConnectionTestResult({ success: false, message: '', tested: false })
   }
 
-  // 处理连接测试结果
-  const handleConnectionTestResult = (success: boolean, message: string) => {
-    console.log('🔗 连接测试结果:', { success, message })
-    setConnectionTestResult({ success, message, tested: true })
+  // 测试连接函数（保存时自动调用）
+  const testConnection = async (): Promise<{ success: boolean, message: string }> => {
+    try {
+      setIsConnectionTesting(true)
+      setConnectionTestResult({ success: false, message: '', tested: false })
+      const response = await fetch('/api/admin/agents/test-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platform: formData.platform,
+          config: formData.platformConfig
+        })
+      })
+
+      if (response.ok) {
+        const data = await response.json()
+        const result = { success: data.success, message: data.message || '' }
+        setConnectionTestResult({ ...result, tested: true })
+        return result
+      } else {
+        const result = { success: false, message: '连接测试失败' }
+        setConnectionTestResult({ ...result, tested: true })
+        return result
+      }
+    } catch (error) {
+      const result = { success: false, message: '网络错误，无法测试连接' }
+      setConnectionTestResult({ ...result, tested: true })
+      return result
+    } finally {
+      setIsConnectionTesting(false)
+    }
   }
 
   // 创建Agent
@@ -362,7 +451,19 @@ export default function AgentsPage() {
     setMessage(null)
 
     try {
-      console.log('📡 准备发送API请求...')
+      // 先测试连接
+      console.log('🔗 开始自动测试连接...')
+      const testResult = await testConnection()
+      console.log('🔗 连接测试结果:', testResult)
+
+      if (!testResult.success) {
+        // 只在弹窗内展示失败原因
+        setIsSaving(false)
+        return
+      }
+
+      console.log('📡 连接测试通过，准备发送API请求...')
+      const loadingMessages = normalizeLoadingMessages(formData.loadingMessagesText)
       const requestData = {
         departmentId: formData.departmentId,
         chineseName: formData.chineseName.trim(),
@@ -373,17 +474,16 @@ export default function AgentsPage() {
         photoUrl: formData.photoUrl.trim() || "",
         platform: formData.platform,
         platformConfig: formData.platformConfig,
+        loadingMessages,
+        enableThinking: formData.enableThinking,
+        thinkTokensPerSecond: normalizeThinkSpeed(formData.thinkTokensPerSecond),
         sortOrder: formData.sortOrder,
-        // 如果连接测试成功，设置为在线状态
-        isOnline: connectionTestResult.tested && connectionTestResult.success,
-        connectionTestedAt: connectionTestResult.tested ? new Date().toISOString() : undefined,
-        lastError: connectionTestResult.tested && !connectionTestResult.success ? connectionTestResult.message : undefined,
+        // 连接测试已通过，设置为在线状态
+        isOnline: true,
+        connectionTestedAt: new Date().toISOString(),
       }
 
       console.log('📤 发送请求数据:', requestData)
-      console.log('📤 平台配置详情:', JSON.stringify(requestData.platformConfig, null, 2))
-      console.log('🔗 连接测试状态:', connectionTestResult)
-      console.log('📊 设置在线状态为:', requestData.isOnline)
 
       const response = await fetch('/api/admin/agents', {
         method: 'POST',
@@ -400,12 +500,10 @@ export default function AgentsPage() {
         console.log('✅ 创建成功，返回数据:', data)
 
         console.log('🔄 关闭弹窗...')
-        // 关闭弹窗
         setIsCreateDialogOpen(false)
         resetForm()
 
         console.log('🔄 刷新列表...')
-        // 刷新列表
         try {
           await fetchAgents()
           console.log('✅ 列表刷新成功')
@@ -413,11 +511,9 @@ export default function AgentsPage() {
           console.warn('⚠️ 刷新列表失败:', fetchError)
         }
 
-        // 显示成功消息
         setMessage({ type: 'success', text: 'Agent创建成功' })
         console.log('✅ 显示成功消息')
 
-        // 3秒后清除消息
         setTimeout(() => {
           setMessage(null)
         }, 3000)
@@ -482,7 +578,20 @@ export default function AgentsPage() {
     setMessage(null)
 
     try {
+      console.log('🔗 开始自动测试连接...')
+      const testResult = await testConnection()
+      console.log('🔗 连接测试结果:', testResult)
+
+      if (!testResult.success) {
+        // 只在弹窗内显示详细原因，不再用全局提示
+        setIsSaving(false)
+        return
+      }
+
+      const isOnline = true
+
       console.log('📡 准备发送更新API请求...')
+      const loadingMessages = normalizeLoadingMessages(formData.loadingMessagesText)
       const requestData = {
         departmentId: formData.departmentId,
         chineseName: formData.chineseName.trim(),
@@ -493,17 +602,15 @@ export default function AgentsPage() {
         photoUrl: formData.photoUrl.trim() || "",
         platform: formData.platform,
         platformConfig: formData.platformConfig,
+        loadingMessages,
+        enableThinking: formData.enableThinking,
+        thinkTokensPerSecond: normalizeThinkSpeed(formData.thinkTokensPerSecond),
         sortOrder: formData.sortOrder,
-        // 如果连接测试成功，更新在线状态
-        isOnline: connectionTestResult.tested && connectionTestResult.success,
-        connectionTestedAt: connectionTestResult.tested ? new Date().toISOString() : undefined,
-        lastError: connectionTestResult.tested && !connectionTestResult.success ? connectionTestResult.message : undefined,
+        isOnline: isOnline,
+        connectionTestedAt: new Date().toISOString(),
       }
 
       console.log('📤 发送更新请求数据:', requestData)
-      console.log('📤 更新平台配置详情:', JSON.stringify(requestData.platformConfig, null, 2))
-      console.log('🔗 连接测试状态:', connectionTestResult)
-      console.log('📊 设置在线状态为:', requestData.isOnline)
 
       const response = await fetch(`/api/admin/agents/${editingAgent.id}`, {
         method: 'PUT',
@@ -519,22 +626,18 @@ export default function AgentsPage() {
         const data = await response.json()
         console.log('更新成功，返回数据:', data)
 
-        // 关闭弹窗
         setIsEditDialogOpen(false)
         setEditingAgent(null)
         resetForm()
 
-        // 刷新列表
         try {
           await fetchAgents()
         } catch (fetchError) {
           console.warn('刷新列表失败:', fetchError)
         }
 
-        // 显示成功消息
         setMessage({ type: 'success', text: 'Agent更新成功' })
 
-        // 3秒后清除消息
         setTimeout(() => {
           setMessage(null)
         }, 3000)
@@ -1095,6 +1198,57 @@ export default function AgentsPage() {
                 />
               </div>
 
+              <div className="space-y-2">
+                <Label htmlFor="create-loading-messages" className="text-white">等待提示文案（每行一条）</Label>
+                <Textarea
+                  id="create-loading-messages"
+                  placeholder={"例如：\n正在思考中...\n正在查询资料，请稍等..."}
+                  value={formData.loadingMessagesText}
+                  onChange={(e) => setFormData(prev => ({ ...prev, loadingMessagesText: e.target.value }))}
+                  className="bg-[#2a2a2a] border-[#3c4043] text-white placeholder:text-gray-500"
+                  rows={4}
+                />
+                <p className="text-xs text-gray-400">
+                  最多 {MAX_LOADING_MESSAGES} 条，当前 {normalizeLoadingMessages(formData.loadingMessagesText).length} 条。留空将使用系统默认文案。
+                </p>
+              </div>
+
+              <div className="space-y-3 rounded-md border border-[#3c4043] bg-[#2a2a2a]/50 p-3">
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="create-enable-thinking" className="text-white">启用 THINK 思考流</Label>
+                  <input
+                    id="create-enable-thinking"
+                    type="checkbox"
+                    checked={formData.enableThinking}
+                    onChange={(e) => setFormData(prev => ({ ...prev, enableThinking: e.target.checked }))}
+                    className="h-4 w-4 rounded border-[#3c4043] bg-[#1f1f1f] text-blue-500 focus:ring-blue-500"
+                  />
+                </div>
+                <p className="text-xs text-gray-400">
+                  仅开启后才会解析并展示 `THINK`/`agent_thought` 思考流，关闭可避免非思考型智能体出现额外思考回复。
+                </p>
+                {formData.enableThinking && (
+                  <div className="space-y-2">
+                    <Label htmlFor="create-think-speed" className="text-white">思考速度（token/s）</Label>
+                    <Input
+                      id="create-think-speed"
+                      type="number"
+                      min={THINK_SPEED_MIN}
+                      max={THINK_SPEED_MAX}
+                      value={formData.thinkTokensPerSecond}
+                      onChange={(e) => setFormData(prev => ({
+                        ...prev,
+                        thinkTokensPerSecond: normalizeThinkSpeed(e.target.value)
+                      }))}
+                      className="bg-[#2a2a2a] border-[#3c4043] text-white placeholder:text-gray-500"
+                    />
+                    <p className="text-xs text-gray-400">
+                      取值范围 {THINK_SPEED_MIN}-{THINK_SPEED_MAX}，建议 5-20。
+                    </p>
+                  </div>
+                )}
+              </div>
+
               {/* 照片上传 */}
               <SuperSimpleUpload
                 photoUrl={formData.photoUrl}
@@ -1112,7 +1266,12 @@ export default function AgentsPage() {
               <div className="space-y-4 border-t border-[#2d2d2d] pt-4">
                 <div className="flex items-center justify-between">
                   <h4 className="text-lg font-medium text-white">平台配置</h4>
-                  {connectionTestResult.tested && (
+                  {isConnectionTesting ? (
+                    <div className="flex items-center text-sm text-blue-400">
+                      <Loader2 className="w-4 h-4 mr-1 animate-spin" />
+                      连接中...
+                    </div>
+                  ) : connectionTestResult.tested ? (
                     <div className={`text-sm px-2 py-1 rounded ${
                       connectionTestResult.success
                         ? 'bg-green-500/20 text-green-400 border border-green-500/30'
@@ -1120,8 +1279,17 @@ export default function AgentsPage() {
                     }`}>
                       {connectionTestResult.success ? '✅ 连接正常' : '❌ 连接失败'}
                     </div>
-                  )}
+                  ) : null}
                 </div>
+                {connectionTestResult.tested && (
+                  <div className={`text-xs rounded px-3 py-2 ${
+                    connectionTestResult.success
+                      ? 'text-green-200 bg-green-500/10 border border-green-500/20'
+                      : 'text-red-200 bg-red-500/10 border border-red-500/20'
+                  }`}>
+                    {connectionTestResult.message || (connectionTestResult.success ? '连接正常' : '请检查API地址或密钥')}
+                  </div>
+                )}
 
                 <div className="space-y-2">
                   <Label htmlFor="create-platform" className="text-white">平台类型</Label>
@@ -1173,11 +1341,6 @@ export default function AgentsPage() {
                         className="bg-[#2a2a2a] border-[#3c4043] text-white placeholder:text-gray-500"
                       />
                     </div>
-                    <ConnectionTest
-                      platform={formData.platform}
-                      config={formData.platformConfig}
-                      onTestResult={handleConnectionTestResult}
-                    />
                   </div>
                 )}
 
@@ -1208,22 +1371,17 @@ export default function AgentsPage() {
                         <SelectTrigger className="bg-[#2a2a2a] border-[#3c4043] text-white">
                           <SelectValue />
                         </SelectTrigger>
-                        <SelectContent className="bg-[#2a2a2a] border-[#3c4043]">
-                          <SelectItem value="gpt-3.5-turbo" className="text-white hover:bg-[#3c4043]">GPT-3.5 Turbo</SelectItem>
-                          <SelectItem value="gpt-4" className="text-white hover:bg-[#3c4043]">GPT-4</SelectItem>
-                          <SelectItem value="gpt-4-turbo" className="text-white hover:bg-[#3c4043]">GPT-4 Turbo</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <ConnectionTest
-                      platform={formData.platform}
-                      config={formData.platformConfig}
-                      onTestResult={handleConnectionTestResult}
-                    />
-                  </div>
-                )}
+                    <SelectContent className="bg-[#2a2a2a] border-[#3c4043]">
+                      <SelectItem value="gpt-3.5-turbo" className="text-white hover:bg-[#3c4043]">GPT-3.5 Turbo</SelectItem>
+                      <SelectItem value="gpt-4" className="text-white hover:bg-[#3c4043]">GPT-4</SelectItem>
+                      <SelectItem value="gpt-4-turbo" className="text-white hover:bg-[#3c4043]">GPT-4 Turbo</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            )}
 
-                {/* 其他平台配置可以类似添加 */}
+            {/* 其他平台配置可以类似添加 */}
               </div>
             </div>
             <DialogFooter>
@@ -1389,6 +1547,57 @@ export default function AgentsPage() {
                 />
               </div>
 
+              <div className="space-y-2">
+                <Label htmlFor="edit-loading-messages" className="text-white">等待提示文案（每行一条）</Label>
+                <Textarea
+                  id="edit-loading-messages"
+                  placeholder={"例如：\n正在思考中...\n正在查询资料，请稍等..."}
+                  value={formData.loadingMessagesText}
+                  onChange={(e) => setFormData(prev => ({ ...prev, loadingMessagesText: e.target.value }))}
+                  className="bg-[#2a2a2a] border-[#3c4043] text-white placeholder:text-gray-500"
+                  rows={4}
+                />
+                <p className="text-xs text-gray-400">
+                  最多 {MAX_LOADING_MESSAGES} 条，当前 {normalizeLoadingMessages(formData.loadingMessagesText).length} 条。留空将使用系统默认文案。
+                </p>
+              </div>
+
+              <div className="space-y-3 rounded-md border border-[#3c4043] bg-[#2a2a2a]/50 p-3">
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="edit-enable-thinking" className="text-white">启用 THINK 思考流</Label>
+                  <input
+                    id="edit-enable-thinking"
+                    type="checkbox"
+                    checked={formData.enableThinking}
+                    onChange={(e) => setFormData(prev => ({ ...prev, enableThinking: e.target.checked }))}
+                    className="h-4 w-4 rounded border-[#3c4043] bg-[#1f1f1f] text-blue-500 focus:ring-blue-500"
+                  />
+                </div>
+                <p className="text-xs text-gray-400">
+                  仅开启后才会解析并展示 `THINK`/`agent_thought` 思考流，关闭可避免非思考型智能体出现额外思考回复。
+                </p>
+                {formData.enableThinking && (
+                  <div className="space-y-2">
+                    <Label htmlFor="edit-think-speed" className="text-white">思考速度（token/s）</Label>
+                    <Input
+                      id="edit-think-speed"
+                      type="number"
+                      min={THINK_SPEED_MIN}
+                      max={THINK_SPEED_MAX}
+                      value={formData.thinkTokensPerSecond}
+                      onChange={(e) => setFormData(prev => ({
+                        ...prev,
+                        thinkTokensPerSecond: normalizeThinkSpeed(e.target.value)
+                      }))}
+                      className="bg-[#2a2a2a] border-[#3c4043] text-white placeholder:text-gray-500"
+                    />
+                    <p className="text-xs text-gray-400">
+                      取值范围 {THINK_SPEED_MIN}-{THINK_SPEED_MAX}，建议 5-20。
+                    </p>
+                  </div>
+                )}
+              </div>
+
               {/* 图片上传 */}
               <SuperSimpleUpload
                 onUpload={(photoUrl, avatarUrl) => {
@@ -1406,7 +1615,12 @@ export default function AgentsPage() {
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h4 className="text-lg font-semibold text-white">平台配置</h4>
-                  {connectionTestResult.tested && (
+                  {isConnectionTesting ? (
+                    <div className="flex items-center text-sm text-blue-400">
+                      <Loader2 className="w-4 h-4 mr-1 animate-spin" />
+                      连接中...
+                    </div>
+                  ) : connectionTestResult.tested ? (
                     <div className={`text-sm px-2 py-1 rounded ${
                       connectionTestResult.success
                         ? 'bg-green-500/20 text-green-400 border border-green-500/30'
@@ -1414,8 +1628,17 @@ export default function AgentsPage() {
                     }`}>
                       {connectionTestResult.success ? '✅ 连接正常' : '❌ 连接失败'}
                     </div>
-                  )}
+                  ) : null}
                 </div>
+                {connectionTestResult.tested && (
+                  <div className={`text-xs rounded px-3 py-2 ${
+                    connectionTestResult.success
+                      ? 'text-green-200 bg-green-500/10 border border-green-500/20'
+                      : 'text-red-200 bg-red-500/10 border border-red-500/20'
+                  }`}>
+                    {connectionTestResult.message || (connectionTestResult.success ? '连接正常' : '请检查API地址或密钥')}
+                  </div>
+                )}
                 <div className="space-y-4">
                   <div className="space-y-2">
                     <Label className="text-white">平台类型</Label>
@@ -1475,11 +1698,6 @@ export default function AgentsPage() {
                           className="bg-[#2a2a2a] border-[#3c4043] text-white placeholder:text-gray-500"
                         />
                       </div>
-                      <ConnectionTest
-                        platform={formData.platform}
-                        config={formData.platformConfig}
-                        onTestResult={handleConnectionTestResult}
-                      />
                     </div>
                   )}
 
@@ -1517,11 +1735,6 @@ export default function AgentsPage() {
                           </SelectContent>
                         </Select>
                       </div>
-                      <ConnectionTest
-                        platform={formData.platform}
-                        config={formData.platformConfig}
-                        onTestResult={handleConnectionTestResult}
-                      />
                     </div>
                   )}
                 </div>

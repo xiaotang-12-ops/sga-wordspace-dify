@@ -64,6 +64,21 @@ const platformConfigSchemas = {
   }),
 }
 
+const loadingMessagesSchema = z.array(
+  z.string()
+    .trim()
+    .min(1, "等待提示文案不能为空")
+    .max(60, "等待提示文案不能超过60个字符")
+).max(12, "等待提示文案最多12条")
+  .optional()
+  .transform((messages) => {
+    if (!messages) return undefined
+    return Array.from(new Set(messages.map(item => item.trim()).filter(Boolean)))
+  })
+
+const THINK_SPEED_MIN = 1
+const THINK_SPEED_MAX = 100
+
 // 创建Agent的验证模式
 const createAgentSchema = z.object({
   departmentId: z.string().min(1, "部门ID不能为空"),
@@ -75,6 +90,9 @@ const createAgentSchema = z.object({
   photoUrl: z.string().optional(),
   platform: z.nativeEnum(AgentPlatform),
   platformConfig: z.any(), // 根据platform动态验证
+  loadingMessages: loadingMessagesSchema,
+  enableThinking: z.boolean().optional(),
+  thinkTokensPerSecond: z.number().int().min(THINK_SPEED_MIN, `思考速度不能小于${THINK_SPEED_MIN}`).max(THINK_SPEED_MAX, `思考速度不能大于${THINK_SPEED_MAX}`).optional(),
   sortOrder: z.number().int().min(0).optional(),
   // 新增连接状态字段
   isOnline: z.boolean().optional(),
@@ -187,7 +205,15 @@ export const POST = withAdminAuth(async (request) => {
       )
     }
 
-    const { platform, platformConfig, departmentId, ...agentData } = validationResult.data
+    const {
+      platform,
+      platformConfig,
+      departmentId,
+      loadingMessages,
+      enableThinking,
+      thinkTokensPerSecond,
+      ...agentData
+    } = validationResult.data
 
     // 验证部门是否存在
     const department = await prisma.department.findFirst({
@@ -268,10 +294,16 @@ export const POST = withAdminAuth(async (request) => {
       platform,
       platformConfig,
       sortOrder: finalSortOrder,
+      enableThinking: Boolean(enableThinking),
+      thinkTokensPerSecond: thinkTokensPerSecond ?? 10,
       // 兼容性字段（如果是Dify平台）
       difyUrl: platform === 'DIFY' ? (platformConfig as any)?.baseUrl : null,
       difyKey: platform === 'DIFY' ? (platformConfig as any)?.apiKey : null,
       ...agentData,
+    }
+
+    if (loadingMessages !== undefined) {
+      createData.loadingMessages = loadingMessages
     }
 
     // 处理连接状态字段

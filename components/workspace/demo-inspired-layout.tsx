@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useMemo } from "react"
 import { useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -38,10 +38,7 @@ import {
   MessageCircle,
   Wallet,
   GraduationCap,
-  ChevronUp,
-  Mic,
-  Video,
-  Phone
+  ChevronUp
 } from "lucide-react"
 import { toText } from '@/app/utils/text'
 
@@ -55,6 +52,9 @@ interface Agent {
   photoUrl?: string
   platform: string
   platformConfig?: any  // 平台配置
+  loadingMessages?: string[]
+  enableThinking?: boolean
+  thinkTokensPerSecond?: number
   isActive: boolean
   isOnline: boolean
   difyUrl?: string  // Dify API URL (兼容字段)
@@ -104,18 +104,53 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
   const [isPasswordDialogOpen, setIsPasswordDialogOpen] = useState(false)
   const [isUserDropdownOpen, setIsUserDropdownOpen] = useState(false)
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
+  const [realAgents, setRealAgents] = useState<Agent[]>(Array.isArray(agents) ? agents : [])
 
   // 聊天状态管理
   const [showChat, setShowChat] = useState(false)
   const [selectedAgent, setSelectedAgent] = useState<Agent | null>(null)
 
+  // 缓存 agentConfig，避免每次渲染创建新引用导致子组件重渲染
+  const agentConfig = useMemo(() => {
+    if (!selectedAgent || !user) return null
+    return {
+      difyUrl: selectedAgent.difyUrl,
+      difyKey: selectedAgent.difyKey,
+      loadingMessages: Array.isArray(selectedAgent.loadingMessages) ? selectedAgent.loadingMessages : [],
+      enableThinking: Boolean(selectedAgent.enableThinking),
+      thinkTokensPerSecond: Number.isFinite(Number(selectedAgent.thinkTokensPerSecond))
+        ? Math.round(Number(selectedAgent.thinkTokensPerSecond))
+        : 10,
+      userId: user.id,
+      userAvatar: user.avatar_url,
+      agentAvatar: selectedAgent.avatarUrl
+    }
+  }, [
+    selectedAgent?.difyUrl,
+    selectedAgent?.difyKey,
+    selectedAgent?.loadingMessages,
+    selectedAgent?.enableThinking,
+    selectedAgent?.thinkTokensPerSecond,
+    selectedAgent?.avatarUrl,
+    user?.id,
+    user?.avatar_url
+  ])
+
   const router = useRouter()
 
-  // 使用传入的真实Agent数据
-  const realAgents = agents || []
+  // 同步父组件传入的Agent数据
+  useEffect(() => {
+    setRealAgents(Array.isArray(agents) ? agents : [])
+  }, [agents])
+
   const cardCount = realAgents.length
   const angle = cardCount > 0 ? 360 / cardCount : 0
   const radius = 300 // 调小半径，更精致的展示
+  const activeAgent = realAgents[selectedIndex]
+
+  const canAgentStartChat = (agent?: Agent | null): boolean => {
+    return Boolean(agent?.isOnline && agent?.difyUrl && agent?.difyKey)
+  }
 
   // 调试：打印Agent数据
   useEffect(() => {
@@ -161,13 +196,15 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
         if (response.ok) {
           const data = await response.json()
           console.log('[DemoLayout] 获取到的最新数据:', data.data)
-          setDepartments(data.data.departments || [])
+          const latestDepartments = Array.isArray(data?.data?.departments) ? data.data.departments : []
+          const latestAgents = Array.isArray(data?.data?.agents) ? data.data.agents : []
 
-          // 如果传入的agents数据过时，这里可以触发父组件更新
-          // 但由于这是props，我们只能在控制台提醒
-          if (data.data.agents && data.data.agents.length > 0) {
-            console.log('[DemoLayout] 检测到最新Agent数据，建议刷新页面获取最新配置')
-          }
+          setDepartments(latestDepartments)
+          setRealAgents(latestAgents)
+          console.log('[DemoLayout] 已同步最新Agent与部门数据:', {
+            departmentCount: latestDepartments.length,
+            agentCount: latestAgents.length
+          })
         }
       } catch (error) {
         console.error('获取部门数据失败:', error)
@@ -176,6 +213,47 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
 
     fetchDepartments()
   }, [])
+
+  // 当Agent列表变化时，修正选中索引，避免越界
+  useEffect(() => {
+    if (realAgents.length === 0) {
+      setSelectedIndex(0)
+      return
+    }
+
+    if (selectedIndex >= realAgents.length) {
+      setSelectedIndex(0)
+    }
+  }, [realAgents.length, selectedIndex])
+
+  // Agent配置更新后，同步当前聊天中的选中Agent，确保立即生效
+  useEffect(() => {
+    if (!selectedAgent) return
+
+    const latestSelectedAgent = realAgents.find(agent => agent.id === selectedAgent.id)
+    if (!latestSelectedAgent) {
+      setShowChat(false)
+      setSelectedAgent(null)
+      return
+    }
+
+    const prevLoadingMessages = Array.isArray(selectedAgent.loadingMessages) ? selectedAgent.loadingMessages : []
+    const nextLoadingMessages = Array.isArray(latestSelectedAgent.loadingMessages) ? latestSelectedAgent.loadingMessages : []
+    const hasAgentConfigChanged =
+      selectedAgent.difyUrl !== latestSelectedAgent.difyUrl ||
+      selectedAgent.difyKey !== latestSelectedAgent.difyKey ||
+      selectedAgent.avatarUrl !== latestSelectedAgent.avatarUrl ||
+      selectedAgent.chineseName !== latestSelectedAgent.chineseName ||
+      selectedAgent.position !== latestSelectedAgent.position ||
+      selectedAgent.isOnline !== latestSelectedAgent.isOnline ||
+      Boolean(selectedAgent.enableThinking) !== Boolean(latestSelectedAgent.enableThinking) ||
+      Number(selectedAgent.thinkTokensPerSecond ?? 10) !== Number(latestSelectedAgent.thinkTokensPerSecond ?? 10) ||
+      JSON.stringify(prevLoadingMessages) !== JSON.stringify(nextLoadingMessages)
+
+    if (hasAgentConfigChanged) {
+      setSelectedAgent(latestSelectedAgent)
+    }
+  }, [realAgents, selectedAgent])
 
   // 动态生成组织架构
   const orgStructure = departments.map(dept => ({
@@ -301,7 +379,7 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
     })
 
     // 检查Agent是否在线且有必要的配置
-    if (!agent.isOnline || !agent.difyUrl || !agent.difyKey) {
+    if (!canAgentStartChat(agent)) {
       console.warn('Agent不在线或缺少Dify配置:', {
         isOnline: agent.isOnline,
         hasDifyUrl: !!agent.difyUrl,
@@ -322,6 +400,8 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
       difyKey: agent.difyKey ? '***' : undefined // 不在日志中显示完整key
     })
 
+    // 进入聊天时暂停外层旋转，避免聊天区域被周期性重渲染
+    setIsAutoRotating(false)
     setSelectedAgent(agent)
     setShowChat(true)
   }
@@ -330,11 +410,15 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
   const handleBackToMain = () => {
     setShowChat(false)
     setSelectedAgent(null)
+    // 退出聊天后恢复旋转
+    setIsAutoRotating(true)
   }
 
   // 自动旋转效果
   useEffect(() => {
-    if (!isAutoRotating || realAgents.length === 0) return
+    // 聊天弹层打开时暂停轮播，避免子组件反复重渲染
+    // 只有2个或以上Agent时才自动旋转，单个Agent不旋转
+    if (!isAutoRotating || realAgents.length <= 1 || showChat) return
 
     const interval = setInterval(() => {
       setCurrentRotation(prev => prev - angle)
@@ -342,7 +426,7 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
     }, 4000) // 每4秒自动切换
 
     return () => clearInterval(interval)
-  }, [isAutoRotating, angle, cardCount])
+  }, [isAutoRotating, angle, cardCount, showChat, realAgents.length])
 
   // 页面可见性变化时恢复自动旋转
   useEffect(() => {
@@ -539,14 +623,49 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
                 {realAgents.map((agent, index) => {
                   const cardRotation = index * angle
                   const isActive = index === selectedIndex
+                  const canStartChat = canAgentStartChat(agent)
 
                   return (
                     <div
                       key={agent.id}
+                      onClick={() => {
+                        if (!isActive) {
+                          const rotationDiff = index - selectedIndex
+                          setCurrentRotation(prev => prev - rotationDiff * angle)
+                          setSelectedIndex(index)
+                          handleUserInteraction()
+                          return
+                        }
+
+                        if (canStartChat) {
+                          handleStartChat(agent)
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return
+                        event.preventDefault()
+
+                        if (!isActive) {
+                          const rotationDiff = index - selectedIndex
+                          setCurrentRotation(prev => prev - rotationDiff * angle)
+                          setSelectedIndex(index)
+                          handleUserInteraction()
+                          return
+                        }
+
+                        if (canStartChat) {
+                          handleStartChat(agent)
+                        }
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={isActive ? `与${agent.chineseName}开始对话` : `选择${agent.chineseName}`}
                       className={`absolute w-full h-full rounded-[15px] overflow-hidden bg-[#1e1e1e] border-2 transition-all duration-500 flex flex-col ${
                         isActive
                           ? 'border-[#6a5acd] shadow-[0_0_25px_rgba(106,90,205,0.6)] scale-105'
                           : 'border-[#333] shadow-[0_0_10px_rgba(0,0,0,0.5)]'
+                      } ${
+                        isActive ? (canStartChat ? 'cursor-pointer' : 'cursor-not-allowed') : 'cursor-pointer'
                       }`}
                       style={{
                         transform: `rotateY(${cardRotation}deg) translateZ(${radius}px)`,
@@ -672,11 +791,27 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
 
                 {/* Agent基本信息 - 稍微往下 */}
                 <div className="p-6 text-center border-b border-[#2d2d2d] mb-6">
-                  <img
-                    src={realAgents[selectedIndex].avatarUrl || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&h=200&fit=crop'}
-                    alt={realAgents[selectedIndex].chineseName}
-                    className="w-28 h-28 rounded-full object-cover border-4 border-[#6a5acd] ring-4 ring-[#6a5acd]/20 mx-auto mb-6 shadow-lg shadow-[#6a5acd]/30"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (canAgentStartChat(activeAgent)) {
+                        handleStartChat(activeAgent!)
+                      }
+                    }}
+                    disabled={!canAgentStartChat(activeAgent)}
+                    className={`mx-auto mb-6 block rounded-full transition-all duration-200 ${
+                      canAgentStartChat(activeAgent)
+                        ? 'cursor-pointer hover:scale-105 focus:outline-none focus:ring-2 focus:ring-[#6a5acd]'
+                        : 'cursor-not-allowed opacity-80'
+                    }`}
+                    title={canAgentStartChat(activeAgent) ? '点击头像开始对话' : '当前智能体不可对话'}
+                  >
+                    <img
+                      src={realAgents[selectedIndex].avatarUrl || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&h=200&fit=crop'}
+                      alt={realAgents[selectedIndex].chineseName}
+                      className="w-28 h-28 rounded-full object-cover border-4 border-[#6a5acd] ring-4 ring-[#6a5acd]/20 shadow-lg shadow-[#6a5acd]/30"
+                    />
+                  </button>
                   <h3 className="text-2xl font-semibold text-white mb-3">
                     {realAgents[selectedIndex].chineseName}
                   </h3>
@@ -789,9 +924,9 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
                   {/* 主要操作按钮 */}
                   <button
                     onClick={() => handleStartChat(realAgents[selectedIndex])}
-                    disabled={!realAgents[selectedIndex]?.isOnline || !realAgents[selectedIndex]?.difyUrl || !realAgents[selectedIndex]?.difyKey}
+                    disabled={!canAgentStartChat(activeAgent)}
                     className={`w-full flex items-center justify-center px-4 py-3 rounded-lg transition-all duration-300 text-sm font-medium shadow-lg ${
-                      realAgents[selectedIndex]?.isOnline && realAgents[selectedIndex]?.difyUrl && realAgents[selectedIndex]?.difyKey
+                      canAgentStartChat(activeAgent)
                         ? 'bg-gradient-to-r from-[#6a5acd] to-[#8a7aed] hover:from-[#5a4abd] hover:to-[#7a6add] text-white cursor-pointer hover:shadow-[#6a5acd]/50'
                         : 'bg-gray-600 text-gray-400 cursor-not-allowed'
                     }`}
@@ -803,32 +938,6 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
                     }
                   </button>
 
-                  {/* 次要操作按钮组 */}
-                  <div className="grid grid-cols-2 gap-4">
-                    <button
-                      disabled
-                      className="flex items-center justify-center px-3 py-3 bg-[#2d2d2d]/50 text-gray-500 rounded-lg transition-all duration-300 text-sm border border-[#3c4043]/50 cursor-not-allowed"
-                    >
-                      <Mic className="w-4 h-4 mr-2" />
-                      语音通话
-                    </button>
-                    <button
-                      disabled
-                      className="flex items-center justify-center px-3 py-3 bg-[#2d2d2d]/50 text-gray-500 rounded-lg transition-all duration-300 text-sm border border-[#3c4043]/50 cursor-not-allowed"
-                    >
-                      <Video className="w-4 h-4 mr-2" />
-                      视频会议
-                    </button>
-                  </div>
-
-                  {/* 附加功能按钮 */}
-                  <button
-                    disabled
-                    className="w-full flex items-center justify-center px-4 py-3 bg-[#2d2d2d]/50 text-gray-500 rounded-lg transition-all duration-300 text-sm border border-[#3c4043]/50 cursor-not-allowed"
-                  >
-                    <History className="w-4 h-4 mr-2" />
-                    交互历史
-                  </button>
                 </div>
 
                 {/* 下方留空区域 - 适度留空 */}
@@ -880,20 +989,14 @@ export default function DemoInspiredLayout({ user, agents, sessions, company }: 
       />
 
       {/* 聊天界面 */}
-      {showChat && selectedAgent && (
-        <div className="fixed inset-0 z-50 bg-black">
+      {showChat && selectedAgent && agentConfig && (
+        <div className="fixed inset-0 z-50 bg-white">
           <EnhancedChatWithSidebar
             agentName={selectedAgent.chineseName}
             agentAvatar={selectedAgent.avatarUrl}
             onBack={handleBackToMain}
             sessionTitle={`与${selectedAgent.chineseName}的对话`}
-            agentConfig={{
-              difyUrl: selectedAgent.difyUrl,
-              difyKey: selectedAgent.difyKey,
-              userId: user.id,
-              userAvatar: user.avatar_url,  // 传递用户头像
-              agentAvatar: selectedAgent.avatarUrl  // 传递Agent头像
-            }}
+            agentConfig={agentConfig}
           />
         </div>
       )}

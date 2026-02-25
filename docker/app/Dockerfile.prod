@@ -13,10 +13,16 @@ WORKDIR /app
 COPY package*.json ./
 
 # 安装依赖
-RUN npm ci --legacy-peer-deps --timeout=300000 --retry=3
+RUN npm ci --legacy-peer-deps --include=optional --timeout=300000 --retry=3
+
+# 保险：sharp 的平台二进制属于 optionalDependencies，网络/registry 波动时可能被跳过；这里强制补装一次
+RUN npm install --include=optional --no-save sharp@0.34.3
 
 # 重新安装 sharp（确保使用正确的二进制文件）
 RUN npm rebuild sharp
+
+# 构建期断言：避免 optionalDependencies 缺失导致运行时 sharp 无法加载（进而让 API 返回 HTML 500）
+RUN node -e "require('sharp'); console.log('sharp-ok')"
 
 COPY . .
 
